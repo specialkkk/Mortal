@@ -324,6 +324,9 @@ def test_small_actor_big_learner(tmp_path):
     recs = [json.loads(l) for l in open(tmp_path / 'metrics.jsonl')]
     assert [r['games_by'] for r in recs] == ['learner', 'actor', 'actor']
     assert all('actor_kl' in r and 'rho' in r for r in recs)
+    # the reference policy is pi_old, not the current learner: the ratio and
+    # approx_kl must move once the learner trains
+    assert any(abs(r['approx_kl']) > 0 for r in recs)
     state = torch.load(tmp_path / 'latest.pth', weights_only=True)
     assert state['actor_config']['dim'] == 16
     assert run_selfplay(cfg, iterations=1) == 4  # resume restores the actor
