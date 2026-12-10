@@ -135,6 +135,8 @@ Lance_v3 = '/root/data/hikari/models/Lance_v3.pth'
 every = 10
 opponent = 'mortal:/root/data/hikari/models/zeus.pth'   # your strongest model
 seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result
+target = 2.48                  # goal: avg rank <= 2.48 vs 3x zeus (equal = 2.50)
+confirm_seeds = 5000           # screening eval <= target -> confirm on 20,000 fresh duplicate hanchans
 extra_seeds = 250              # also checked every eval; promotion blocked if significantly weaker vs any
 [eval.extra_opponents]
 Throne_v2 = 'mortal:/root/data/hikari/models/Throne_v2.pth'

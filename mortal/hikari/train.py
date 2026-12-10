@@ -371,7 +371,7 @@ def configure_sp_cache(capacity):
     return sp_cache
 
 
-def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
+def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C, seed_offset=100000):
     """1 trainee vs 3 opponents, duplicate seating (each wall played 4 times,
     trainee in every seat), greedy play on both sides. ``net`` may also be a
     ``kind:path`` spec string."""
@@ -385,22 +385,26 @@ def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
     if path.isdir(log_dir):
         shutil.rmtree(log_dir)
     env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
-    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(100000, seed_key), seed_count=seeds)
+    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(seed_offset, seed_key), seed_count=seeds)
     return summarize(rankings)
 
 
-def verdict(s):
+def verdict(s, target=None):
     """Success criterion vs the reference (zeus): 1 trainee vs 3 copies of
-    the reference, so an equal player averages exactly 2.5."""
+    the reference, so an equal player averages exactly 2.5. With ``target``
+    (e.g. 2.48) a significant win whose mean also reaches the target is
+    reported as TARGET MET."""
     lo, hi = s['avg_rank_ci95']
     if hi < 2.5:
+        if target is not None and s['avg_rank'] <= target:
+            return 'TARGET MET (significant, <= %.3f)' % target
         return 'STRONGER (significant)'
     if lo > 2.5:
         return 'WEAKER (significant)'
     return 'stronger (not yet significant)' if s['avg_rank'] < 2.5 else 'weaker (not yet significant)'
 
 
-def gauntlet(cfg, ckpt, opponents, seeds, log_dir):
+def gauntlet(cfg, ckpt, opponents, seeds, log_dir, target=None):
     """Final acceptance: the candidate against each opponent separately on
     held-out walls (eval seed key, never used for training). Passing means
     significantly stronger than the first (reference) opponent and not
@@ -411,11 +415,11 @@ def gauntlet(cfg, ckpt, opponents, seeds, log_dir):
     for spec in opponents:
         kind, p = spec.split(':', 1)
         s = evaluate(net, kind, p, seeds, device, path.join(log_dir, path.basename(p)))
-        s['verdict'] = verdict(s)
+        s['verdict'] = verdict(s, target if spec == opponents[0] else None)
         results[spec] = s
         print(f'{path.basename(p):<20} {format_summary(s)} -> {s["verdict"]}')
     ref = results[opponents[0]]['verdict']
-    passed = ref == 'STRONGER (significant)' and all(
+    passed = ref.startswith(('STRONGER (significant)', 'TARGET MET')) and all(
         r['verdict'] != 'WEAKER (significant)' for r in results.values())
     print('GAUNTLET', 'PASSED' if passed else 'NOT PASSED')
     return passed, results
@@ -724,9 +728,20 @@ def run_selfplay(cfg, iterations=None):
         if ev.get('every') and it % ev['every'] == 0 and ev.get('opponent'):
             kind, p = ev['opponent'].split(':', 1)
             s = evaluate(play_net(), kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
-            s['verdict'] = verdict(s)
+            target = ev.get('target')
+            s['verdict'] = verdict(s, target)
             record['eval'] = s
             log.info(f'eval iter {it}: {format_summary(s)} -> {s["verdict"]}')
+            # screening eval reached the target: confirm on a fresh, larger
+            # set of walls (independent of the screening walls)
+            if target is not None and ev.get('confirm_seeds') and s['avg_rank'] <= target:
+                c = evaluate(play_net(), kind, p, ev['confirm_seeds'], device,
+                             path.join(run_dir, 'eval_games_confirm'), seed_offset=200000)
+                c['verdict'] = verdict(c, target)
+                record['eval_confirm'] = c
+                log.info(f'confirm iter {it}: {format_summary(c)} -> {c["verdict"]}')
+                if c['verdict'].startswith('TARGET MET'):
+                    save_ckpt(path.join(run_dir, f'target_met_{it:06d}.pth'), play_net(), critic, iteration=it)
             # anti-overfitting: also check models the reference is not, and
             # refuse to promote a candidate that got significantly worse
             # against any of them while improving against the reference
@@ -808,11 +823,13 @@ def main(argv=None):
     ga.add_argument('opponents', nargs='+', help='first one is the reference, e.g. mortal:/path/zeus.pth')
     ga.add_argument('--seeds', type=int, default=2500)
     ga.add_argument('--log-dir', default='gauntlet_games')
+    ga.add_argument('--target', type=float, default=None, help='avg rank goal vs the reference, e.g. 2.48')
     ev = sub.add_parser('eval')
     ev.add_argument('--ckpt', required=True, help='hikari checkpoint, or mortal:/path')
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
     ev.add_argument('--seeds', type=int, default=250, help='each seed = 4 hanchan')
     ev.add_argument('--log-dir', default='eval_games')
+    ev.add_argument('--target', type=float, default=None, help='avg rank goal, e.g. 2.48')
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     if args.cmd == 'bc':
@@ -821,7 +838,7 @@ def main(argv=None):
         from .grp import train_grp
         train_grp(args.globs, args.out, steps=args.steps, device=cfg['device'])
     elif args.cmd == 'gauntlet':
-        gauntlet(cfg, args.ckpt, args.opponents, args.seeds, args.log_dir)
+        gauntlet(cfg, args.ckpt, args.opponents, args.seeds, args.log_dir, args.target)
     elif args.cmd == 'league-eval':
         league_eval(cfg, args.models, args.seeds, args.log_dir)
     elif args.cmd == 'gen-teacher':
@@ -833,7 +850,7 @@ def main(argv=None):
         net = args.ckpt if args.ckpt.startswith('mortal:') else load_net(args.ckpt, device)[0]
         kind, p = args.opponent.split(':', 1)
         s = evaluate(net, kind, p, args.seeds, device, args.log_dir)
-        s['verdict'] = verdict(s)
+        s['verdict'] = verdict(s, args.target)
         print(format_summary(s), '->', s['verdict'])
         print(json.dumps(s))
 
