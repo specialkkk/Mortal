@@ -1,0 +1,122 @@
+# Cloud version of config.4090.toml (Linux, 1..N GPUs such as RTX 5090). Same pipeline.
+# Starts from your Mortal v4 checkpoints (512 ch x 24 blocks), distils their
+# ensemble, then trains purely by ACH self-play. See README section 8.
+#
+# Put the five checkpoints in /root/hikari/models/ (or edit the paths below).
+#
+# Step 0  pick the base model (round robin, ~half a day):
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml league-eval --seeds 250 \
+#     mortal:/root/hikari/models/zeus.pth mortal:/root/hikari/models/Throne_v2.pth \
+#     mortal:/root/hikari/models/Throne_v1.pth mortal:/root/hikari/models/Aegis_v2.pth \
+#     mortal:/root/hikari/models/Lance_v3.pth
+#   -> set [init].mortal to the model with the lowest mean, keep the best 3 in [teachers].
+# Step 1  teacher games + ensemble distillation (~1-2 days):
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml gen-teacher --teacher ensemble --seeds 5000 --out /root/hikari/runs/teacher_games
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml train-grp /root/hikari/runs/teacher_games/*.json.gz --out /root/hikari/runs/hikari/grp.pth
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml bc
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml eval --ckpt /root/hikari/runs/hikari/bc.pth --opponent mortal:/root/hikari/models/zeus.pth --seeds 2500
+# Step 2  ACH self-play, run as long as you like (Ctrl+C and rerun to resume):
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml selfplay
+
+device = 'cuda:0'
+run_dir = '/root/hikari/runs/hikari'
+amp = true                     # bf16 autocast
+ema_decay = 0.999              # eval / snapshots / best.pth use EMA weights
+compile = true                 # torch.compile for the learner (Linux)
+
+[init]
+mortal = '/root/hikari/models/zeus.pth'     # replace with the round-robin winner
+q_temperature = 0.1
+
+[teachers]
+files = [
+    '/root/hikari/models/zeus.pth',
+    '/root/hikari/models/Throne_v2.pth',
+    '/root/hikari/models/Lance_v3.pth',
+]
+q_temperature = 0.1
+
+[model]
+backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
+attn_after_blocks = [8, 16, 24]  # zero-initialised tile attention blocks (+7.9M params), warm start unchanged
+attn_heads = 8
+attn_mlp_ratio = 2
+
+[critic]
+dim = 192
+depth = 4
+heads = 6
+
+[reward]
+# GRP trained on the teacher games (train-grp above), or a Mortal GRP checkpoint.
+grp_state_file = '/root/hikari/runs/hikari/grp.pth'
+# Tenhou Houou-like placement points (+90/+45/0/-135 scaled): strongly avoid 4th,
+# which is what stable dan measures. Mortal's default [6,4,2,0] treats all gaps equally.
+pts = [6.0, 3.0, 0.0, -9.0]
+
+[optim]
+lr = 2e-5                      # distillation from an already strong init: small lr
+selfplay_lr = 5e-6
+weight_decay = 0.01
+max_grad_norm = 1.0
+warmup_steps = 500
+new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x faster than the inherited ResNet
+
+[loss]
+policy_loss = 'ach'
+ratio_clip = 0.5
+logit_threshold = 6.0
+entropy_weight = 5e-4
+entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
+entropy_beta = 1e-4
+anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
+anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
+value_weight = 0.5
+rank_weight = 0.1
+critic_weight = 0.5
+hand_weight = 0.05
+tenpai_weight = 0.1
+wait_weight = 0.1
+
+[bc]
+globs = ['/root/hikari/runs/teacher_games/*.json.gz']
+trust_seed = true
+soft_targets = true            # match the teacher ensemble's distribution
+batch_size = 512
+epochs = 2
+num_workers = 4
+file_batch_size = 20
+log_every = 100
+save_every = 2000
+
+[selfplay]
+seeds_per_iter = 500           # 2,000 hanchans per iteration
+batch_size = 1024              # 32 GB cards; 512 for 16-24 GB
+temperature = 1.0
+self_play_prob = 0.5           # other half: your models + past snapshots (PFSP)
+critic_warmup_iters = 5
+kl_target = 0.01
+min_lr = 1e-7
+max_lr = 3e-5
+snapshot_every = 10
+max_snapshots = 20
+num_workers = 0               # data is loaded in-process (rayon, all cores) so the sp cache is shared
+# throughput (see README section 9)
+sp_cache = true                # reuse v4 single-player EV tables between playing and training
+sp_cache_entries = 1000000     # ~150 entries per hanchan, a few KB each
+pipeline = true                # play iteration k+1 while learning on iteration k
+gen_threads = 'auto'           # concurrent arenas; Rust uses every CPU core inside each
+batch_buckets = true           # pad inference batches to 32/64/128/... sizes
+compile_inference = true       # torch.compile + CUDA graphs for the actors
+actor_devices = 'auto'         # every visible GPU runs arenas; learner on `device`
+[selfplay.external_opponents]
+zeus = '/root/hikari/models/zeus.pth'
+Throne_v1 = '/root/hikari/models/Throne_v1.pth'
+Throne_v2 = '/root/hikari/models/Throne_v2.pth'
+Aegis_v2 = '/root/hikari/models/Aegis_v2.pth'
+Lance_v3 = '/root/hikari/models/Lance_v3.pth'
+
+[eval]
+every = 10
+opponent = 'mortal:/root/hikari/models/zeus.pth'   # your strongest model
+seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result
