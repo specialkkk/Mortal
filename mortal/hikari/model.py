@@ -145,6 +145,49 @@ class GatedTileAttention(nn.Module):
         return t.transpose(1, 2)
 
 
+class BeliefAdapter(nn.Module):
+    """Per-tile belief head that reads Mortal's residual trunk *before* it is
+    flattened to the 1024-d policy feature.
+
+    The trunk map ``(B, C, 34)`` keeps one feature vector per tile kind, which
+    is exactly the granularity of the belief targets (how many copies of tile
+    k does opponent j hold, is k one of j's waits). Reading the 1024-d feature
+    instead forces those 3x34 per-tile answers through a bottleneck that was
+    trained only for the policy. A small Transformer over the 34 tile tokens
+    plus one global token (initialised from the policy feature) produces
+
+    * per opponent and tile: 5 hand-count logits + 1 wait logit,
+    * per opponent: a tenpai logit (from the global token),
+    * an optional value / rank estimate (also from the global token).
+
+    It only reads the trunk, so training it with the trunk frozen leaves the
+    policy bit-for-bit unchanged."""
+
+    def __init__(self, channels, feat_dim=1024, dim=128, depth=2, heads=4):
+        super().__init__()
+        self.in_proj = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, dim))
+        self.tile_emb = nn.Parameter(torch.zeros(NUM_TILES, dim))
+        nn.init.normal_(self.tile_emb, std=0.02)
+        self.glob_proj = nn.Sequential(nn.LayerNorm(feat_dim), nn.Linear(feat_dim, dim))
+        self.blocks = nn.ModuleList(Block(dim, heads, NUM_TILES + 1) for _ in range(depth))
+        self.ln = nn.LayerNorm(dim)
+        self.tile_out = nn.Linear(dim, NUM_OPP * (HAND_CLASSES + 1))
+        self.tenpai_out = nn.Linear(dim, NUM_OPP)
+        self.value_out = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1 + 4))
+
+    def forward(self, tile_map: Tensor, phi: Tensor):
+        b = tile_map.shape[0]
+        t = self.in_proj(tile_map.transpose(1, 2)) + self.tile_emb       # (B, 34, D)
+        g = self.glob_proj(phi).unsqueeze(1)                              # (B, 1, D)
+        x = torch.cat((g, t), dim=1)
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.ln(x)
+        g, t = x[:, 0], x[:, 1:]
+        bel = self.tile_out(t).view(b, NUM_TILES, NUM_OPP, HAND_CLASSES + 1).transpose(1, 2)
+        return bel, self.tenpai_out(g), self.value_out(g)
+
+
 class HikariNet(nn.Module):
     """``backbone='transformer'``: the tile Transformer above.
     ``backbone='mortal'``: Mortal's ResNet ``Brain`` (so an existing Mortal
@@ -153,13 +196,22 @@ class HikariNet(nn.Module):
 
     def __init__(self, *, version=4, backbone='transformer', dim=256, depth=8, heads=8, dropout=0.0,
                  conv_channels=192, num_blocks=40, freeze_bn=True, attn_after_blocks=(), attn_heads=8,
-                 attn_mlp_ratio=2):
+                 attn_mlp_ratio=2, belief_tap='feature', belief_dim=128, belief_depth=2, belief_heads=4,
+                 adapter_value=False):
         super().__init__()
         self.version = version
         self.backbone = backbone
         self.config = dict(version=version, backbone=backbone, dim=dim, depth=depth, heads=heads, dropout=dropout,
                            conv_channels=conv_channels, num_blocks=num_blocks, freeze_bn=freeze_bn,
-                           attn_after_blocks=list(attn_after_blocks), attn_heads=attn_heads, attn_mlp_ratio=attn_mlp_ratio)
+                           attn_after_blocks=list(attn_after_blocks), attn_heads=attn_heads, attn_mlp_ratio=attn_mlp_ratio,
+                           belief_tap=belief_tap, belief_dim=belief_dim, belief_depth=belief_depth,
+                           belief_heads=belief_heads, adapter_value=adapter_value)
+        assert belief_tap in ('feature', 'tiles')
+        assert belief_tap == 'feature' or backbone == 'mortal', "belief_tap='tiles' is for the Mortal backbone"
+        self.belief_tap = belief_tap
+        # adapter_value: value / rank come from the belief adapter's global
+        # token (which reads the per-tile trunk map) instead of value_head(phi)
+        self.adapter_value = adapter_value and belief_tap == 'tiles'
         if backbone == 'transformer':
             in_channels = obs_shape(version)[0]
             # global token 0: policy/value, global token 1: belief
@@ -186,6 +238,8 @@ class HikariNet(nn.Module):
                 nn.Linear(feat, 512), nn.GELU(), nn.Linear(512, NUM_OPP * NUM_TILES * (HAND_CLASSES + 1)),
             )
             self.tenpai_head = nn.Linear(feat, NUM_OPP)
+            if belief_tap == 'tiles':
+                self.belief_adapter = BeliefAdapter(conv_channels, feat, belief_dim, belief_depth, belief_heads)
         else:
             raise ValueError(f'unknown backbone {backbone}')
 
@@ -199,7 +253,10 @@ class HikariNet(nn.Module):
             other = self.other_head(g_pol)                                      # (B, 9)
             logits = torch.cat((discard, aka, other), dim=-1)
         else:
-            phi = self._mortal_features(obs)
+            if self.belief_tap == 'tiles' and with_aux:
+                phi, tile_map = self._mortal_features(obs, tap=True)
+            else:
+                phi = self._mortal_features(obs)
             g_pol = g_bel = phi
             logits = self.policy_head(phi)
         if masks is not None:
@@ -209,27 +266,51 @@ class HikariNet(nn.Module):
             return out
 
         v = self.value_head(g_pol)
-        out['value'] = v[:, 0]
-        out['rank_logits'] = v[:, 1:]
+        tenpai = None
         if self.backbone == 'transformer':
             bel = self.belief_tile_head(tiles).view(b, NUM_TILES, NUM_OPP, HAND_CLASSES + 1).transpose(1, 2)
+        elif self.belief_tap == 'tiles':
+            bel, tenpai, v_ad = self.belief_adapter(tile_map, phi)
+            if self.adapter_value:
+                v = v_ad
         else:
             bel = self.belief_head(phi).view(b, NUM_OPP, NUM_TILES, HAND_CLASSES + 1)
+        out['value'] = v[:, 0]
+        out['rank_logits'] = v[:, 1:]
         out['hand_logits'] = bel[..., :HAND_CLASSES]                         # (B, 3, 34, 5)
         out['wait_logits'] = bel[..., HAND_CLASSES]                          # (B, 3, 34)
-        out['tenpai_logits'] = self.tenpai_head(g_bel)                       # (B, 3)
+        out['tenpai_logits'] = self.tenpai_head(g_bel) if tenpai is None else tenpai   # (B, 3)
         return out
 
 
-    def _mortal_features(self, obs):
-        if len(self.tile_attn) == 0:
+    def _mortal_features(self, obs, tap=False):
+        """``phi`` (B, 1024); with ``tap=True`` also the trunk map (B, C, 34)
+        after the last residual block + norm + activation."""
+        if len(self.tile_attn) == 0 and not tap:
             return self.encoder(obs)
-        x = obs
+        tap_at = self.config['num_blocks'] + 2   # [conv_in, blocks.., norm, actv] -> index of actv
+        x, tile_map = obs, None
         for i, layer in enumerate(self.encoder.encoder.net):
             x = layer(x)
             if str(i) in self.tile_attn:
                 x = self.tile_attn[str(i)](x)
-        return self.encoder.actv(x)
+            if tap and i == tap_at:
+                tile_map = x
+        phi = self.encoder.actv(x)
+        return (phi, tile_map) if tap else phi
+
+    def policy_parameters(self):
+        """Everything the action logits depend on (trunk + policy head)."""
+        if self.backbone == 'mortal':
+            return [p for n, p in self.named_parameters()
+                    if n.startswith(('encoder.', 'policy_head.', 'tile_attn.'))]
+        return [p for n, p in self.named_parameters()
+                if n.startswith(('encoder.', 'discard_head.', 'aka_head.', 'other_head.'))]
+
+    def head_parameters(self):
+        """Belief / tenpai / value / rank heads: the logits do not depend on them."""
+        pol = {id(p) for p in self.policy_parameters()}
+        return [p for p in self.parameters() if id(p) not in pol]
 
     def new_parameters(self):
         """Parameters that do not come from a Mortal checkpoint (heads,
@@ -320,6 +401,22 @@ class OracleCritic(nn.Module):
     def forward(self, obs: Tensor, invisible_obs: Tensor) -> Tensor:
         _, glob = self.encoder(torch.cat((obs, invisible_obs), dim=1))
         return self.head(glob[:, 0]).squeeze(-1)
+
+
+def belief_targets_full(invisible_obs: Tensor, version=4):
+    """Like ``belief_targets`` plus the furiten flag: a dict with
+    ``hand`` (B,3,34) long, ``tenpai`` (B,3), ``waits`` (B,3,34), ``furiten`` (B,3)
+    and ``shanten`` (B,3) long."""
+    assert version in (2, 3, 4)
+    per_opp = 17
+    rows = invisible_obs[:, :NUM_OPP * per_opp].view(-1, NUM_OPP, per_opp, NUM_TILES)
+    return dict(
+        hand=rows[:, :, 0:4].sum(2).round().long().clamp_(0, 4),
+        tenpai=rows[:, :, 7, 0],
+        waits=rows[:, :, 15],
+        furiten=rows[:, :, 16, 0],
+        shanten=rows[:, :, 7:14, 0].argmax(-1),
+    )
 
 
 def belief_targets(invisible_obs: Tensor, version=4):
