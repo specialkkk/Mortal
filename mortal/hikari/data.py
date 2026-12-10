@@ -27,8 +27,8 @@ class RewardFn:
     def _lazy_init(self):
         from model import GRP
         from reward_calculator import RewardCalculator
-        grp = GRP(**self.grp_network)
         state = torch.load(self.grp_state_file, weights_only=True, map_location='cpu')
+        grp = GRP(**(self.grp_network or state.get('network') or {}))
         grp.load_state_dict(state['model'])
         self.calc = RewardCalculator(grp, self.pts)
 

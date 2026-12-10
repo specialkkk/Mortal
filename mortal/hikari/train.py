@@ -387,6 +387,7 @@ def run_selfplay(cfg, iterations=None):
     latest = path.join(run_dir, 'latest.pth')
     bc_file = path.join(run_dir, 'bc.pth')
     it, seed_cursor, lr, ema_state = 0, 0, None, None
+    ent_w = lw.get('entropy_weight', 1e-3)
     seed_key = secrets.randbits(63)
     best_file = path.join(run_dir, 'best.json')
     best = json.load(open(best_file)) if path.exists(best_file) else {'avg_rank': math.inf}
@@ -398,6 +399,7 @@ def run_selfplay(cfg, iterations=None):
         it, seed_cursor, seed_key = state['iteration'], state['seed_cursor'], state['seed_key']
         lr = state.get('lr')
         ema_state = state.get('ema')
+        ent_w = state.get('ent_w', ent_w)
         log.info(f'resumed from iteration {it}')
     elif path.exists(bc_file):
         state = torch.load(bc_file, weights_only=True, map_location=device)
@@ -480,7 +482,7 @@ def run_selfplay(cfg, iterations=None):
                 aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
                 # first iterations: only fit the critic / heads so advantages are meaningful
                 pol_w = 0.0 if it < c.get('critic_warmup_iters', 0) else 1.0
-                loss = pol_w * (pl - lw.get('entropy_weight', 1e-3) * ent) + aux
+                loss = pol_w * (pl - ent_w * ent) + aux
                 if anchor_logits is not None:
                     akl = kl_to_anchor(logits, anchor_logits, masks)
                     loss = loss + anchor_w * akl
@@ -500,6 +502,11 @@ def run_selfplay(cfg, iterations=None):
             record['vs_opponent'] = summarize(rankings)
         log.info(f'iter {it} vs {opp_name or "self"}: batches={meter.n} ' + ' '.join(f'{k}={v:.4f}' for k, v in metrics.items()))
 
+        # Suphx-style adaptive entropy bonus: alpha += beta * (H_target - H)
+        if lw.get('entropy_target') and meter.n:
+            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (lw['entropy_target'] - metrics['entropy']))
+        record['entropy_weight'] = ent_w
+
         # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
         kl_target = c.get('kl_target', 0)
         if kl_target and meter.n:
@@ -511,7 +518,7 @@ def run_selfplay(cfg, iterations=None):
             lr = min(max(lr, c.get('min_lr', 1e-7)), c.get('max_lr', 1e-4))
             set_lr(opt, lr)
         record['lr'] = lr
-        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr,
+        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr, ent_w=ent_w,
                   ema=ema.net.state_dict() if ema else None)
         if it % c.get('snapshot_every', 10) == 0:
             snap = path.join(run_dir, 'snapshots', f'{it:06d}.pth')
@@ -575,6 +582,10 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('bc')
     sp = sub.add_parser('selfplay'); sp.add_argument('--iterations', type=int)
+    gp = sub.add_parser('train-grp', help='train the GRP reward model on mjai logs (e.g. teacher games)')
+    gp.add_argument('globs', nargs='+')
+    gp.add_argument('--out', required=True)
+    gp.add_argument('--steps', type=int, default=20000)
     tg = sub.add_parser('gen-teacher', help='dump games of a teacher model playing itself (for bc)')
     tg.add_argument('--teacher', required=True, help='mortal:/path or hikari:/path')
     tg.add_argument('--seeds', type=int, default=2500, help='each seed = 4 hanchan')
@@ -592,6 +603,9 @@ def main(argv=None):
     cfg = load_config(args.config)
     if args.cmd == 'bc':
         run_bc(cfg)
+    elif args.cmd == 'train-grp':
+        from .grp import train_grp
+        train_grp(args.globs, args.out, steps=args.steps, device=cfg['device'])
     elif args.cmd == 'league-eval':
         league_eval(cfg, args.models, args.seeds, args.log_dir)
     elif args.cmd == 'gen-teacher':

@@ -262,6 +262,11 @@ def test_end_to_end(tmp_path):
     gen_teacher_games(cfg2, 'ensemble', 1, str(run2 / 'teacher'))
     assert len(glob.glob(str(run2 / 'teacher' / '*.json.gz'))) == 4
     cfg2['bc'].update(globs=[str(run2 / 'teacher' / '*.json.gz')], trust_seed=True)
+    # placement-aware reward without human logs: GRP trained on the teacher games
+    from hikari.grp import train_grp
+    train_grp([str(run2 / 'teacher' / '*.json.gz')], str(run2 / 'grp.pth'), steps=3, batch_size=16, hidden_size=8, num_layers=1)
+    cfg2['reward'] = {'grp_state_file': str(run2 / 'grp.pth'), 'pts': [6.0, 3.0, 0.0, -9.0]}
+    cfg2['loss'].update(entropy_target=1.0, entropy_beta=1e-3)
     assert run_bc(cfg2) == 3
     assert os.path.exists(run2 / 'bc_ema.pth')
     assert run_selfplay(cfg2, iterations=1) == 1
