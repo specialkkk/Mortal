@@ -299,14 +299,44 @@ def run_bc(cfg):
 # --------------------------------------------------------------------------
 # stage 2: ACH self-play league
 
-def selfplay_games(engine_trainee, engine_opp, log_dir, seed_start, seed_count):
+def selfplay_games(make_engines, log_dir, seed_start, seed_count, threads=1):
+    """Run ``seed_count`` duplicate sets (x4 hanchans). With ``threads > 1``
+    the seeds are split over several arenas running concurrently in threads:
+    libriichi releases the GIL while it simulates and encodes features, so one
+    arena encodes on the CPU while another runs the network on the GPU."""
+    from concurrent.futures import ThreadPoolExecutor
     from libriichi.arena import OneVsThree
     if path.isdir(log_dir):
         shutil.rmtree(log_dir)
-    env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
-    rankings = env.py_vs_py(challenger=engine_trainee, champion=engine_opp, seed_start=seed_start, seed_count=seed_count)
-    files = sorted(glob.glob(path.join(log_dir, '*.json.gz')))
+    threads = max(1, min(threads, seed_count))
+    chunks = [seed_count // threads + (i < seed_count % threads) for i in range(threads)]
+
+    def run(i):
+        start = seed_start[0] + sum(chunks[:i])
+        a, b = make_engines()
+        env = OneVsThree(disable_progress_bar=True, log_dir=path.join(log_dir, str(i)))
+        return env.py_vs_py(challenger=a, champion=b, seed_start=(start, seed_start[1]), seed_count=chunks[i])
+
+    if threads == 1:
+        results = [run(0)]
+    else:
+        with ThreadPoolExecutor(threads) as ex:
+            results = list(ex.map(run, range(threads)))
+    rankings = [sum(r[k] for r in results) for k in range(4)]
+    files = sorted(glob.glob(path.join(log_dir, '*', '*.json.gz')))
     return rankings, files
+
+
+def configure_sp_cache(capacity):
+    """Reuse the v4 single-player EV tables computed while playing when the
+    same decisions are re-encoded for training (libriichi.sp_cache)."""
+    try:
+        from libriichi import sp_cache
+    except ImportError:
+        log.warning('libriichi built without sp_cache, rebuild it for faster self-play')
+        return None
+    sp_cache.configure(capacity)
+    return sp_cache
 
 
 def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
@@ -434,29 +464,65 @@ def run_selfplay(cfg, iterations=None):
     iterations = iterations or c.get('iterations', 0)
     end_it = it + iterations if iterations else math.inf
 
+    sp_cache = configure_sp_cache(c.get('sp_cache_entries', 1_000_000)) if c.get('sp_cache', True) else None
+    pipeline = c.get('pipeline', True)
+    eng_kw = dict(device=device, temperature=temperature, enable_amp=amp,
+                  compile=c.get('compile_inference', False), batch_buckets=c.get('batch_buckets', False))
+    from concurrent.futures import ThreadPoolExecutor
+    gen_pool = ThreadPoolExecutor(1)
+
+    def submit_generation(gen_idx):
+        """Snapshot the current weights and play one iteration's games in a
+        background thread (so it overlaps with learning when pipelined)."""
+        nonlocal seed_cursor
+        behaviour = copy.deepcopy(net).eval().requires_grad_(False)
+        opp_name = league.pick()
+        if opp_name is not None:
+            m = league.members[opp_name]
+
+        def make_engines():
+            trainee = HikariEngine(behaviour, name='trainee', **eng_kw)
+            if opp_name is None:
+                return trainee, HikariEngine(behaviour, name='trainee', **eng_kw)
+            return trainee, opponent_engine(m['kind'], m['path'], device, 'opponent', temperature=temperature, greedy=False)
+
+        seeds = c['seeds_per_iter']
+        start = (seed_cursor, seed_key)
+        seed_cursor += seeds
+        game_dir = path.join(run_dir, f'games{gen_idx % 2}')
+
+        def job():
+            t = time.time()
+            rankings, files = selfplay_games(make_engines, game_dir, start, seeds, gen_threads)
+            return rankings, files, opp_name, behaviour, time.time() - t
+
+        return gen_pool.submit(job)
+
+    gen_threads = c.get('gen_threads', 'auto')
+    if gen_threads == 'auto':
+        # Rust (rayon) already spreads game simulation and feature encoding
+        # over every core; a few concurrent arenas keep the GPU busy while
+        # the others are on the CPU.
+        gen_threads = max(2, min(8, (os.cpu_count() or 4) // 6))
+    log.info(f'cpu cores: {os.cpu_count()}, rayon threads: {os.environ.get("RAYON_NUM_THREADS", "all")}, '
+             f'arenas in parallel: {gen_threads}, pipeline: {pipeline}, sp cache: {sp_cache is not None}')
+    pending = submit_generation(it)
     while it < end_it:
         t0 = time.time()
-        behaviour = copy.deepcopy(net).eval().requires_grad_(False)
-
-        # ---- 1. generate games
-        opp_name = league.pick()
-        trainee = HikariEngine(behaviour, name='trainee', device=device, temperature=temperature, enable_amp=amp)
-        if opp_name is None:
-            opp_engine = HikariEngine(behaviour, name='trainee', device=device, temperature=temperature, enable_amp=amp)
-        else:
-            m = league.members[opp_name]
-            opp_engine = opponent_engine(m['kind'], m['path'], device, 'opponent', temperature=temperature, greedy=False)
-        game_dir = path.join(run_dir, 'games')
-        seeds = c['seeds_per_iter']
-        rankings, files = selfplay_games(trainee, opp_engine, game_dir, (seed_cursor, seed_key), seeds)
-        seed_cursor += seeds
+        # ---- 1. games for this iteration (already running in the background)
+        rankings, files, opp_name, behaviour, t_gen = pending.result()
+        t_wait = time.time() - t0
         if opp_name is not None:
             s = summarize(rankings)
             league.record(opp_name, s['avg_rank'], s['games'])
-        t_gen = time.time() - t0
+        if pipeline and it + 1 < end_it:
+            # next iteration's games are played by the current (pre-update)
+            # weights; ACH's ratio uses exactly that behaviour policy
+            pending = submit_generation(it + 1)
 
         # ---- 2. learn from the trainee seats
-        loader = make_loader(c, files, cfg, reward_fn, ['trainee'], trust_seed=True)
+        loader = make_loader(dict(c, num_workers=0) if sp_cache is not None else c,
+                             files, cfg, reward_fn, ['trainee'], trust_seed=True)
         net.train(); critic.train()
         meter = Meter()
         anchor_w = lw.get('anchor_kl_weight', 0) * (lw.get('anchor_kl_decay', 1.0) ** it)
@@ -495,9 +561,14 @@ def run_selfplay(cfg, iterations=None):
                 ema.update(net)
             meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats})
         it += 1
+        if not pipeline and it < end_it:
+            pending = submit_generation(it)
         metrics = meter.mean()
         record = {'stage': 'selfplay', 'iteration': it, 'opponent': opp_name or 'self', 'samples_batches': meter.n,
-                  'gen_sec': t_gen, 'total_sec': time.time() - t0, **metrics}
+                  'gen_sec': t_gen, 'wait_gen_sec': t_wait, 'total_sec': time.time() - t0,
+                  'hanchans_per_hour': 4 * c['seeds_per_iter'] * 3600 / max(time.time() - t0, 1e-6), **metrics}
+        if sp_cache is not None:
+            record['sp_cache'] = dict(zip(('entries', 'hits', 'misses'), sp_cache.stats()))
         if opp_name is not None:
             record['vs_opponent'] = summarize(rankings)
         log.info(f'iter {it} vs {opp_name or "self"}: batches={meter.n} ' + ' '.join(f'{k}={v:.4f}' for k, v in metrics.items()))
@@ -538,6 +609,7 @@ def run_selfplay(cfg, iterations=None):
                     json.dump(best, f, indent=2)
                 log.info(f'new best at iteration {it}: avg rank {s["avg_rank"]:.4f}')
         write_metrics(run_dir, record)
+    gen_pool.shutdown(wait=True)
     return it
 
 

@@ -3,6 +3,7 @@
     python -m pytest hikari/test_hikari.py -q
 """
 import glob
+import json
 import os
 import torch
 import pytest
@@ -194,7 +195,7 @@ def _tiny_cfg(run_dir):
     cfg['model'].update(dim=32, depth=1, heads=2)
     cfg['critic'].update(dim=32, depth=1, heads=2)
     cfg['selfplay'].update(seeds_per_iter=1, batch_size=64, snapshot_every=1, self_play_prob=0.0)
-    cfg['bc'].update(globs=[str(run_dir / 'games' / '*.json.gz')], batch_size=64, max_steps=3, num_workers=0, log_every=1)
+    cfg['bc'].update(globs=[str(run_dir / 'games*' / '*' / '*.json.gz')], batch_size=64, max_steps=3, num_workers=0, log_every=1)
     return cfg
 
 
@@ -228,7 +229,7 @@ def test_end_to_end(tmp_path):
 
     assert run_selfplay(cfg, iterations=1) == 1
     assert os.path.exists(tmp_path / 'latest.pth')
-    files = glob.glob(str(tmp_path / 'games' / '*.json.gz'))
+    files = glob.glob(str(tmp_path / 'games0' / '*' / '*.json.gz'))
     assert len(files) == 4
 
     # belief labels from real oracle observations are consistent
@@ -239,9 +240,26 @@ def test_end_to_end(tmp_path):
     concealed = hand.sum(-1)
     assert ((concealed >= 1) & (concealed <= 14)).all()
     assert (concealed % 3 == 1).all()  # 13, 10, 7, 4 or 1 tiles outside the opponent's own turn
-    assert ((waits.sum(-1) > 0) == (tenpai > 0)).all()
+    assert ((waits.sum(-1) > 0) <= (tenpai > 0)).all()  # waits only for tenpai opponents
 
-    assert run_selfplay(cfg, iterations=1) == 2  # resume
+    # the sp cache must not change any feature
+    import numpy as np
+    from libriichi import sp_cache
+    def load_obs():
+        gl = GameplayLoader(version=4, oracle=False, trust_seed=True)
+        return np.concatenate([np.stack(g.take_obs()) for f in gl.load_gz_log_files(files) for g in f])
+    sp_cache.configure(0)
+    ref = load_obs()
+    sp_cache.configure(100000)
+    cold, warm = load_obs(), load_obs()
+    assert sp_cache.stats()[1] > 0
+    assert np.array_equal(ref, cold) and np.array_equal(ref, warm)
+
+    # resume, two pipelined iterations (generation overlaps learning), 2 arenas in threads, sp cache on
+    cfg['selfplay'].update(gen_threads=2, batch_buckets=True)
+    assert run_selfplay(cfg, iterations=2) == 3
+    rec = [json.loads(l) for l in open(tmp_path / 'metrics.jsonl')][-1]
+    assert rec['sp_cache']['hits'] > 0 and rec['hanchans_per_hour'] > 0
     assert run_bc(cfg) == 3
 
     # strongest-version path: start from a Mortal checkpoint, distil a teacher

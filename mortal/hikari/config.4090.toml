@@ -100,7 +100,14 @@ min_lr = 1e-7
 max_lr = 3e-5
 snapshot_every = 10
 max_snapshots = 20
-num_workers = 4
+num_workers = 0               # data is loaded in-process (rayon, all cores) so the sp cache is shared
+# throughput (see README section 9)
+sp_cache = true                # reuse v4 single-player EV tables between playing and training
+sp_cache_entries = 1000000     # ~150 entries per hanchan, a few KB each
+pipeline = true                # play iteration k+1 while learning on iteration k
+gen_threads = 'auto'           # concurrent arenas; Rust uses every CPU core inside each
+batch_buckets = true           # pad inference batches to 32/64/128/... sizes
+compile_inference = false      # true on Linux/WSL: torch.compile + CUDA graphs for the actor
 [selfplay.external_opponents]
 zeus = 'D:/majhongai/models/zeus.pth'
 Throne_v1 = 'D:/majhongai/models/Throne_v1.pth'

@@ -192,5 +192,22 @@ duplicate 牌山（同一牌山 4 个座位轮换，自对弈和评估都有，�
 2. **反事实 rollout 标签**（Epsilon-Prism）：关键决策上用同一牌山打分支，进一步降低方差。
 3. **教师-学生神谕蒸馏的策略版**（Suphx）：完全信息策略作老师，KL 逐渐衰减。
 
+## 9. 自对弈吞吐
+
+实测发现瓶颈不在神经网络，而在 Mortal v4 特征里的「单人期望值表」（SP 计算）：同样的对局，关掉它每小时 24.6 万半庄，
+开着只有 7 千（4 核 CPU，不跑网络）。而且同一个决策点会算两次：对局时一次，训练读牌谱时又一次。
+
+| 优化 | 做法 | 实测 |
+| --- | --- | --- |
+| SP 精确缓存（Rust，`libriichi.sp_cache`） | 以计算器的完整输入为键缓存期望值表；对局时写入，训练读牌谱时直接命中 | zeus 自对弈的 4 个半庄：读取 2.05 秒 → 0.04 秒，结果完全一致；对局本身也有约 57% 的重复命中 |
+| 流水线 | 学习第 k 轮时，后台线程已经在用 θ_k 打第 k+1 轮（ACH 用的就是生成数据的那个策略，延迟 1 轮没有偏差） | — |
+| 多个 arena 并行 | 每个 arena 内部 Rust 用满所有核；几个 arena 在线程里交错，一个在 CPU 上编码时另一个在 GPU 上推理 | — |
+| 推理 | fp16 + 锁页内存异步传输；可选批大小分桶 + `torch.compile`（CUDA Graphs） | — |
+| 合计 | 同一台 4 核机器、极小网络、含训练 | 每小时 1,215 → 2,051 半庄（1.7 倍） |
+
+线程数按本机核数自动设置（`gen_threads = 'auto'`，Rust 默认用满全部核）。在 4090 笔记本上真正的瓶颈取决于 CPU 核数和
+41M 模型的推理速度，跑起来以后看 `metrics.jsonl` 里的 `hanchans_per_hour`、`gen_sec` 和 `wait_gen_sec`：
+`wait_gen_sec` 大说明生成跟不上（CPU 或推理慢），接近 0 说明训练是瓶颈。
+
 Windows 下编译 libriichi：`cargo build -p libriichi --lib --release`，再把 `target/release/riichi.dll`
 复制成 `mortal/libriichi.pyd`。
