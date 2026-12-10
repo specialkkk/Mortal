@@ -326,7 +326,7 @@ class Belief:
     def from_outputs(out: Dict[str, torch.Tensor], i=0, *, full=True):
         """``full=False`` reproduces the old expected-count-only sampler."""
         hand = out['hand_logits'][i].float().softmax(-1)              # (3, 34, 5)
-        exp = (hand * torch.arange(5, dtype=hand.dtype)).sum(-1)
+        exp = (hand * torch.arange(5, dtype=hand.dtype, device=hand.device)).sum(-1)
         ten = out['tenpai_logits'][i].float().sigmoid()
         if not full:
             return Belief(exp.cpu().numpy() + 1e-3, ten.cpu().numpy())
