@@ -136,3 +136,28 @@ LuckyJ 不开放对战，NAGA 也不开放，所以只能分层评估：
 * Schulman et al., *Proximal Policy Optimization Algorithms*, arXiv:1707.06347
 * Espeholt et al., *IMPALA*, ICML 2018
 * Nishimori et al., *Mahjax: A GPU-Accelerated Mahjong Simulator*, arXiv:2605.20577
+
+## 8. 单张 4090 笔记本的最强版本方案（`config.4090.toml`）
+
+已有的 5 个模型（zeus、Throne_v1/v2、Aegis_v2、Lance_v3）都是 Mortal v4、512 通道 × 24 块、约 4,100 万参数。
+从零开始自对弈，在单卡上很难追上它们；改成小模型再蒸馏又会损失强度。所以最强的路线是：
+
+1. **直接继承最强模型**（`backbone = 'mortal'`）：Hikari 的编码器就是 Mortal 的 ResNet，权重从最强模型拷过来；
+   策略头用 softmax(Q/0.1) 初始化，初始决策和原模型完全一致（已在真实的 zeus 权重上验证一致率 100%）。
+   在这个基础上加神谕 critic、信念头和价值头。
+2. **循环赛选底座**（`league-eval`）：5 个模型两两 1 对 3 duplicate 对局，平均名次最低的作底座，前 3 名作老师。
+3. **集成蒸馏**（`gen-teacher --teacher ensemble` + `bc`）：老师集成（几个模型概率取平均）通常比任何单个模型都强。
+   让集成自己对打生成牌谱，学生用软标签学习集成的分布，同时把 critic 和信念头训练好。
+   晋级门槛：学生对底座模型的平均名次不高于 2.50。
+4. **纯自对弈**（`selfplay`）：之后完全不用 Mortal 的在线训练路线，只做 ACH 自对弈：
+   * 一半对局是自己打自己，另一半从你的 5 个模型和历史快照中按 PFSP 抽对手；对某个模型赢得越多，它被抽中的概率越低，自然被淘汰；
+   * 对老师集成的 KL 约束每轮乘 0.99 衰减，前期防崩坏，后期放开；
+   * 前 5 轮只训练 critic，再开始更新策略；
+   * 学习率按 KL 目标自动调节（来自 Epsilon-Nano 的做法）；
+   * 每 10 轮对你最强的模型打 4,000 局 duplicate，成绩最好的权重自动保存为 `best.pth`。
+
+强度优先，所以第 4 步可以一直跑下去，随时 Ctrl+C，重新运行会接着训练。`metrics.jsonl` 里的 `gen_sec`
+是每轮生成 1,000 个半庄的耗时，可以据此估算一周能打多少局。显存不够时先把 `batch_size` 降到 256。
+
+Windows 下编译 libriichi：`cargo build -p libriichi --lib --release`，再把 `target/release/riichi.dll`
+复制成 `mortal/libriichi.pyd`。

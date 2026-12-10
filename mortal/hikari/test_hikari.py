@@ -126,6 +126,27 @@ def test_league(tmp_path):
     assert League(str(tmp_path / 'l.json')).members['mortal']['games'] == 100
 
 
+def test_init_from_mortal_matches_q(tmp_path):
+    from model import Brain, DQN
+    from hikari.model import init_from_mortal, mortal_net_config, MortalEnsemble
+    f = str(tmp_path / 'm.pth')
+    _fake_mortal_ckpt(f)
+    net = HikariNet(**mortal_net_config(f)).eval()
+    init_from_mortal(net, f, q_temperature=0.1)
+    state = torch.load(f, weights_only=True)
+    brain, dqn = Brain(version=4, conv_channels=16, num_blocks=1).eval(), DQN(version=4).eval()
+    brain.load_state_dict(state['mortal']); dqn.load_state_dict(state['current_dqn'])
+    obs, masks = random_batch()
+    with torch.no_grad():
+        q = dqn(brain(obs), masks)
+        out = net(obs, masks)
+        ens = MortalEnsemble([f, f], q_temperature=0.1)(obs, masks)['logits']
+    # same policy as softmax(Q / 0.1), up to a per-state constant
+    assert torch.allclose(out['logits'].log_softmax(-1)[masks], (q / 0.1).log_softmax(-1)[masks], atol=1e-4)
+    assert torch.allclose(ens.exp()[masks], (q / 0.1).softmax(-1)[masks], atol=1e-5)
+    assert out['hand_logits'].shape == (8, 3, 34, 5)
+
+
 def _tiny_cfg(run_dir):
     from hikari.train import load_config
     cfg = load_config(None)
@@ -178,6 +199,27 @@ def test_end_to_end(tmp_path):
 
     assert run_selfplay(cfg, iterations=1) == 2  # resume
     assert run_bc(cfg) == 3
+
+    # strongest-version path: start from a Mortal checkpoint, distil a teacher
+    # ensemble from its own games, then ACH self-play with the teachers in the
+    # league and as KL anchor
+    from hikari.train import gen_teacher_games, league_eval
+    mortal2 = str(tmp_path / 'mortal2.pth')
+    _fake_mortal_ckpt(mortal2)
+    run2 = tmp_path / 'run2'
+    cfg2 = _tiny_cfg(run2)
+    cfg2['init'] = {'mortal': mortal_ckpt, 'q_temperature': 0.1}
+    cfg2['teachers'] = {'files': [mortal_ckpt, mortal2], 'q_temperature': 0.1}
+    cfg2['selfplay'].update(external_opponents={'m1': mortal_ckpt, 'm2': mortal2}, self_play_prob=0.5, kl_target=0.01)
+    cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1}
+    gen_teacher_games(cfg2, 'ensemble', 1, str(run2 / 'teacher'))
+    assert len(glob.glob(str(run2 / 'teacher' / '*.json.gz'))) == 4
+    cfg2['bc'].update(globs=[str(run2 / 'teacher' / '*.json.gz')], trust_seed=True)
+    assert run_bc(cfg2) == 3
+    assert run_selfplay(cfg2, iterations=1) == 1
+    assert os.path.exists(run2 / 'best.pth')
+    table = league_eval(cfg2, [f'mortal:{mortal_ckpt}', f'mortal:{mortal2}'], 1, str(run2 / 'le'))
+    assert len(table) == 2
     net, _ = load_net(str(tmp_path / 'latest.pth'))
     s = evaluate(net, 'mortal', mortal_ckpt, 1, torch.device('cpu'), str(tmp_path / 'eval'))
     assert s['games'] == 4

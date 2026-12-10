@@ -1,0 +1,40 @@
+# Quick baseline from an existing Mortal checkpoint (no human logs needed).
+#   python -m hikari.train -c hikari/config.quickstart.toml gen-teacher --teacher mortal:/path/to/mortal.pth --seeds 2500 --out runs/teacher_games
+#   python -m hikari.train -c hikari/config.quickstart.toml bc
+#   python -m hikari.train -c hikari/config.quickstart.toml selfplay --iterations 200
+#   python -m hikari.train -c hikari/config.quickstart.toml eval --ckpt runs/hikari_quick/latest.pth --opponent mortal:/path/to/mortal.pth --seeds 1000
+device = 'cuda:0'
+run_dir = 'runs/hikari_quick'
+
+[model]
+dim = 256
+depth = 6
+heads = 8
+
+[critic]
+dim = 128
+depth = 3
+heads = 4
+
+[bc]
+globs = ['runs/teacher_games/*.json.gz']
+trust_seed = true              # arena logs carry the wall seed -> exact oracle features
+batch_size = 1024
+max_steps = 0                  # 0 = one pass over the teacher games
+epochs = 3
+num_workers = 4
+log_every = 100
+save_every = 2000
+
+[selfplay]
+seeds_per_iter = 250
+batch_size = 1024
+self_play_prob = 0.5           # the other half: play against the teacher
+num_workers = 4
+[selfplay.external_opponents]
+mortal = '/path/to/mortal.pth'
+
+[eval]
+every = 10
+opponent = 'mortal:/path/to/mortal.pth'
+seeds = 500

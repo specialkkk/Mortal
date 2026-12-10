@@ -1,0 +1,102 @@
+# "Strongest version" on one RTX 4090 laptop GPU (16 GB), strength first.
+# Starts from your Mortal v4 checkpoints (512 ch x 24 blocks), distils their
+# ensemble, then trains purely by ACH self-play. See README section 8.
+#
+# Put the five checkpoints in D:/majhongai/models/ (or edit the paths below).
+#
+# Step 0  pick the base model (round robin, ~half a day):
+#   python -m hikari.train -c hikari/config.4090.toml league-eval --seeds 250 ^
+#     mortal:D:/majhongai/models/zeus.pth mortal:D:/majhongai/models/Throne_v2.pth ^
+#     mortal:D:/majhongai/models/Throne_v1.pth mortal:D:/majhongai/models/Aegis_v2.pth ^
+#     mortal:D:/majhongai/models/Lance_v3.pth
+#   -> set [init].mortal to the model with the lowest mean, keep the best 3 in [teachers].
+# Step 1  teacher games + ensemble distillation (~1-2 days):
+#   python -m hikari.train -c hikari/config.4090.toml gen-teacher --teacher ensemble --seeds 5000 --out runs/teacher_games
+#   python -m hikari.train -c hikari/config.4090.toml bc
+#   python -m hikari.train -c hikari/config.4090.toml eval --ckpt runs/hikari_4090/bc.pth --opponent mortal:D:/majhongai/models/zeus.pth --seeds 2500
+# Step 2  ACH self-play, run as long as you like (Ctrl+C and rerun to resume):
+#   python -m hikari.train -c hikari/config.4090.toml selfplay
+
+device = 'cuda:0'
+run_dir = 'runs/hikari_4090'
+amp = true
+
+[init]
+mortal = 'D:/majhongai/models/zeus.pth'     # replace with the round-robin winner
+q_temperature = 0.1
+
+[teachers]
+files = [
+    'D:/majhongai/models/zeus.pth',
+    'D:/majhongai/models/Throne_v2.pth',
+    'D:/majhongai/models/Lance_v3.pth',
+]
+q_temperature = 0.1
+
+[model]
+backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
+
+[critic]
+dim = 192
+depth = 4
+heads = 6
+
+[reward]
+grp_state_file = ''            # a Mortal GRP checkpoint if you have one; empty = score-delta reward
+pts = [6.0, 4.0, 2.0, 0.0]
+
+[optim]
+lr = 2e-5                      # distillation from an already strong init: small lr
+selfplay_lr = 5e-6
+weight_decay = 0.01
+max_grad_norm = 1.0
+warmup_steps = 500
+
+[loss]
+policy_loss = 'ach'
+ratio_clip = 0.5
+logit_threshold = 6.0
+entropy_weight = 5e-4
+anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
+anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
+value_weight = 0.5
+rank_weight = 0.1
+critic_weight = 0.5
+hand_weight = 0.05
+tenpai_weight = 0.1
+wait_weight = 0.1
+
+[bc]
+globs = ['runs/teacher_games/*.json.gz']
+trust_seed = true
+soft_targets = true            # match the teacher ensemble's distribution
+batch_size = 512
+epochs = 2
+num_workers = 4
+file_batch_size = 20
+log_every = 100
+save_every = 2000
+
+[selfplay]
+seeds_per_iter = 250           # 1,000 hanchans per iteration
+batch_size = 512
+temperature = 1.0
+self_play_prob = 0.5           # other half: your models + past snapshots (PFSP)
+critic_warmup_iters = 5
+kl_target = 0.01
+min_lr = 1e-7
+max_lr = 3e-5
+snapshot_every = 10
+max_snapshots = 20
+num_workers = 4
+[selfplay.external_opponents]
+zeus = 'D:/majhongai/models/zeus.pth'
+Throne_v1 = 'D:/majhongai/models/Throne_v1.pth'
+Throne_v2 = 'D:/majhongai/models/Throne_v2.pth'
+Aegis_v2 = 'D:/majhongai/models/Aegis_v2.pth'
+Lance_v3 = 'D:/majhongai/models/Lance_v3.pth'
+
+[eval]
+every = 10
+opponent = 'mortal:D:/majhongai/models/zeus.pth'   # your strongest model
+seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result

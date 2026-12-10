@@ -27,7 +27,8 @@ from .data import LogDataset, RewardFn, to_device
 from .engine import HikariEngine
 from .league import League
 from .losses import POLICY_LOSSES, belief_loss, entropy, kl_to_anchor
-from .model import HikariNet, OracleCritic, belief_targets, parameter_count
+from .model import (HikariNet, OracleCritic, MortalEnsemble, belief_targets, init_from_mortal,
+                    mortal_net_config, parameter_count)
 from .stats import format_summary, summarize
 
 log = logging.getLogger('hikari')
@@ -37,10 +38,31 @@ log = logging.getLogger('hikari')
 # helpers
 
 def build_models(cfg, device):
-    version = cfg['model'].get('version', 4)
-    net = HikariNet(**cfg['model']).to(device)
-    critic = OracleCritic(version=version, **cfg['critic']).to(device)
-    return net, critic
+    mcfg = dict(cfg['model'])
+    init = cfg.get('init', {}).get('mortal')
+    if init:
+        mcfg.update(mortal_net_config(init))
+    net = HikariNet(**mcfg)
+    if init:
+        init_from_mortal(net, init, cfg['init'].get('q_temperature', 0.1))
+        log.info(f'policy initialised from Mortal checkpoint {init}')
+    critic = OracleCritic(version=mcfg.get('version', 4), **cfg['critic'])
+    return net.to(device), critic.to(device)
+
+
+def build_teacher(cfg, device):
+    t = cfg.get('teachers', {})
+    if not t.get('files'):
+        return None
+    ens = MortalEnsemble(t['files'], t.get('q_temperature', 0.1), device)
+    log.info(f'teacher ensemble of {len(t["files"])} Mortal checkpoints')
+    return ens.to(device)
+
+
+def soft_ce(logits, teacher_logits, masks):
+    p = teacher_logits.softmax(-1)
+    logq = logits.masked_fill(~masks, -torch.inf).log_softmax(-1).masked_fill(~masks, 0.)
+    return -(p * logq).sum(-1).mean()
 
 
 def build_optimizer(cfg, *modules):
@@ -108,6 +130,10 @@ def load_mortal_engine(state_file, device, name):
 def opponent_engine(spec_kind, spec_path, device, name, temperature=1.0, greedy=True):
     if spec_kind == 'mortal':
         return load_mortal_engine(spec_path, device, name)
+    if spec_kind == 'ensemble':  # comma separated Mortal checkpoints
+        net = MortalEnsemble(spec_path.split(','), device=device)
+        return HikariEngine(net, name=name, device=device, temperature=temperature, greedy=greedy,
+                            enable_amp=device.type == 'cuda')
     net, _ = load_net(spec_path, device)
     return HikariEngine(net, name=name, device=device, temperature=temperature, greedy=greedy,
                         enable_amp=device.type == 'cuda')
@@ -190,6 +216,7 @@ def run_bc(cfg):
     log.info(f'bc files: {len(files):,}')
     loader = make_loader(c, files, cfg, make_reward_fn(cfg), c.get('player_names') or None, trust_seed=c.get('trust_seed', False))
     amp = device.type == 'cuda' and cfg.get('amp', True)
+    teacher = build_teacher(cfg, device) if c.get('soft_targets', True) else None
 
     steps, meter = 0, Meter()
     max_steps = c.get('max_steps', 0)
@@ -198,7 +225,10 @@ def run_bc(cfg):
         obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
             out = net(obs, masks)
-            bc_ce = torch.nn.functional.cross_entropy(out['logits'].float(), actions)
+            if teacher is not None:
+                bc_ce = soft_ce(out['logits'].float(), teacher(obs, masks)['logits'].float(), masks)
+            else:
+                bc_ce = torch.nn.functional.cross_entropy(out['logits'].float(), actions)
             aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
             loss = bc_ce + aux
         opt.zero_grad(set_to_none=True)
@@ -237,15 +267,65 @@ def selfplay_games(engine_trainee, engine_opp, log_dir, seed_start, seed_count):
 
 def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
     """1 trainee vs 3 opponents, duplicate seating (each wall played 4 times,
-    trainee in every seat), greedy play on both sides."""
+    trainee in every seat), greedy play on both sides. ``net`` may also be a
+    ``kind:path`` spec string."""
     from libriichi.arena import OneVsThree
-    chal = HikariEngine(net, name='hikari', device=device, greedy=True, enable_amp=device.type == 'cuda')
+    if isinstance(net, str):
+        kind, p = net.split(':', 1)
+        chal = opponent_engine(kind, p, device, 'hikari', greedy=True)
+    else:
+        chal = HikariEngine(net, name='hikari', device=device, greedy=True, enable_amp=device.type == 'cuda')
     opp = opponent_engine(opp_kind, opp_path, device, 'opponent', greedy=True)
     if path.isdir(log_dir):
         shutil.rmtree(log_dir)
     env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
     rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(100000, seed_key), seed_count=seeds)
     return summarize(rankings)
+
+
+def league_eval(cfg, specs, seeds, log_dir):
+    """Round robin: every model plays 1v3 against three copies of every other
+    model on the same walls. Lower avg rank = stronger."""
+    device = torch.device(cfg['device'])
+    names = [sp.rsplit('/', 1)[-1] for sp in specs]
+    table = {}
+    for i, a in enumerate(specs):
+        for j, b in enumerate(specs):
+            if i == j:
+                continue
+            kind, p = b.split(':', 1)
+            s = evaluate(a, kind, p, seeds, device, path.join(log_dir, f'{i}_{j}'))
+            table[(names[i], names[j])] = s
+            log.info(f'{names[i]} vs 3x {names[j]}: {format_summary(s)}')
+    print('\navg rank of row model vs 3 copies of column model (lower is better)')
+    print(' ' * 16 + ''.join(f'{n[:12]:>13}' for n in names) + '     mean')
+    for a in names:
+        vals = [table[(a, b)]['avg_rank'] for b in names if b != a]
+        cells = ''.join(f'{table[(a, b)]["avg_rank"]:>13.4f}' if b != a else f'{"-":>13}' for b in names)
+        print(f'{a[:15]:<16}{cells}{sum(vals) / len(vals):>9.4f}')
+    return table
+
+
+def gen_teacher_games(cfg, teacher, seeds, out_dir, seed_key=0x7EAC):
+    """Fast path: let an existing strong model (e.g. a Mortal checkpoint) play
+    all four seats and dump the logs. ``bc`` on these logs (with
+    ``trust_seed = true``) distils the teacher into Hikari, including exact
+    oracle features, so no human game records are needed to get a baseline."""
+    from libriichi.arena import OneVsThree
+    device = torch.device(cfg['device'])
+    if teacher == 'ensemble':
+        ens = build_teacher(cfg, device)
+        a = HikariEngine(ens, name='teacher', device=device, enable_amp=device.type == 'cuda')
+        b = HikariEngine(ens, name='teacher', device=device, enable_amp=device.type == 'cuda')
+    else:
+        kind, p = teacher.split(':', 1)
+        a = opponent_engine(kind, p, device, 'teacher', greedy=True)
+        b = opponent_engine(kind, p, device, 'teacher', greedy=True)
+    os.makedirs(out_dir, exist_ok=True)
+    env = OneVsThree(disable_progress_bar=False, log_dir=out_dir)
+    rankings = env.py_vs_py(challenger=a, champion=b, seed_start=(0, seed_key), seed_count=seeds)
+    log.info(f'teacher games written to {out_dir}: {sum(rankings)} hanchans')
+    return rankings
 
 
 def run_selfplay(cfg, iterations=None):
@@ -262,14 +342,17 @@ def run_selfplay(cfg, iterations=None):
     opt = build_optimizer(cfg, net, critic)
     latest = path.join(run_dir, 'latest.pth')
     bc_file = path.join(run_dir, 'bc.pth')
-    it, seed_cursor = 0, 0
+    it, seed_cursor, lr = 0, 0, None
     seed_key = secrets.randbits(63)
+    best_file = path.join(run_dir, 'best.json')
+    best = json.load(open(best_file)) if path.exists(best_file) else {'avg_rank': math.inf}
     if path.exists(latest):
         state = torch.load(latest, weights_only=True, map_location=device)
         net.load_state_dict(state['net']); critic.load_state_dict(state['critic'])
         if 'optimizer' in state:
             opt.load_state_dict(state['optimizer'])
         it, seed_cursor, seed_key = state['iteration'], state['seed_cursor'], state['seed_key']
+        lr = state.get('lr')
         log.info(f'resumed from iteration {it}')
     elif path.exists(bc_file):
         state = torch.load(bc_file, weights_only=True, map_location=device)
@@ -277,11 +360,15 @@ def run_selfplay(cfg, iterations=None):
         log.info('initialised from bc.pth')
     else:
         log.warning('no bc.pth found, starting self-play from scratch')
+    if not path.exists(latest) or lr is None:
+        lr = cfg['optim']['selfplay_lr']
     for g in opt.param_groups:
-        g['lr'] = cfg['optim']['selfplay_lr']
+        g['lr'] = lr
 
     anchor = None
-    if lw.get('anchor_kl_weight', 0) > 0 and path.exists(bc_file):
+    if lw.get('anchor_kl_weight', 0) > 0 and cfg.get('teachers', {}).get('files'):
+        anchor = build_teacher(cfg, device)
+    elif lw.get('anchor_kl_weight', 0) > 0 and path.exists(bc_file):
         anchor, _ = load_net(bc_file, device)
         anchor.eval().requires_grad_(False)
 
@@ -342,7 +429,9 @@ def run_selfplay(cfg, iterations=None):
                 )
                 ent = entropy(logits, masks)
                 aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
-                loss = pl - lw.get('entropy_weight', 1e-3) * ent + aux
+                # first iterations: only fit the critic / heads so advantages are meaningful
+                pol_w = 0.0 if it < c.get('critic_warmup_iters', 0) else 1.0
+                loss = pol_w * (pl - lw.get('entropy_weight', 1e-3) * ent) + aux
                 if anchor_logits is not None:
                     akl = kl_to_anchor(logits, anchor_logits, masks)
                     loss = loss + anchor_w * akl
@@ -360,8 +449,19 @@ def run_selfplay(cfg, iterations=None):
             record['vs_opponent'] = summarize(rankings)
         log.info(f'iter {it} vs {opp_name or "self"}: batches={meter.n} ' + ' '.join(f'{k}={v:.4f}' for k, v in metrics.items()))
 
-        # ---- 3. snapshot / league / eval
-        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key)
+        # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
+        kl_target = c.get('kl_target', 0)
+        if kl_target and meter.n:
+            kl = abs(metrics.get('approx_kl', 0))
+            if kl > 2 * kl_target:
+                lr /= 1.5
+            elif kl < kl_target / 2:
+                lr *= 1.5
+            lr = min(max(lr, c.get('min_lr', 1e-7)), c.get('max_lr', 1e-4))
+            for g in opt.param_groups:
+                g['lr'] = lr
+        record['lr'] = lr
+        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr)
         if it % c.get('snapshot_every', 10) == 0:
             snap = path.join(run_dir, 'snapshots', f'{it:06d}.pth')
             save_ckpt(snap, net, None)
@@ -373,6 +473,12 @@ def run_selfplay(cfg, iterations=None):
             s = evaluate(net, kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
             record['eval'] = s
             log.info(f'eval iter {it}: {format_summary(s)}')
+            if s['avg_rank'] < best['avg_rank']:
+                best = {'avg_rank': s['avg_rank'], 'iteration': it, 'eval': s}
+                shutil.copy(latest, path.join(run_dir, 'best.pth'))
+                with open(best_file, 'w') as f:
+                    json.dump(best, f, indent=2)
+                log.info(f'new best at iteration {it}: avg rank {s["avg_rank"]:.4f}')
         write_metrics(run_dir, record)
     return it
 
@@ -418,8 +524,16 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('bc')
     sp = sub.add_parser('selfplay'); sp.add_argument('--iterations', type=int)
+    tg = sub.add_parser('gen-teacher', help='dump games of a teacher model playing itself (for bc)')
+    tg.add_argument('--teacher', required=True, help='mortal:/path or hikari:/path')
+    tg.add_argument('--seeds', type=int, default=2500, help='each seed = 4 hanchan')
+    tg.add_argument('--out', required=True)
+    le = sub.add_parser('league-eval', help='round robin between models')
+    le.add_argument('models', nargs='+', help='mortal:/path or hikari:/path')
+    le.add_argument('--seeds', type=int, default=250)
+    le.add_argument('--log-dir', default='league_eval_games')
     ev = sub.add_parser('eval')
-    ev.add_argument('--ckpt', required=True)
+    ev.add_argument('--ckpt', required=True, help='hikari checkpoint, or mortal:/path')
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
     ev.add_argument('--seeds', type=int, default=250, help='each seed = 4 hanchan')
     ev.add_argument('--log-dir', default='eval_games')
@@ -427,11 +541,15 @@ def main(argv=None):
     cfg = load_config(args.config)
     if args.cmd == 'bc':
         run_bc(cfg)
+    elif args.cmd == 'league-eval':
+        league_eval(cfg, args.models, args.seeds, args.log_dir)
+    elif args.cmd == 'gen-teacher':
+        gen_teacher_games(cfg, args.teacher, args.seeds, args.out)
     elif args.cmd == 'selfplay':
         run_selfplay(cfg, args.iterations)
     else:
         device = torch.device(cfg['device'])
-        net, _ = load_net(args.ckpt, device)
+        net = args.ckpt if args.ckpt.startswith('mortal:') else load_net(args.ckpt, device)[0]
         kind, p = args.opponent.split(':', 1)
         s = evaluate(net, kind, p, args.seeds, device, args.log_dir)
         print(format_summary(s))

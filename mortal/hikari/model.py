@@ -98,29 +98,55 @@ class TileTransformer(nn.Module):
 
 
 class HikariNet(nn.Module):
-    def __init__(self, *, version=4, dim=256, depth=8, heads=8, dropout=0.0):
+    """``backbone='transformer'``: the tile Transformer above.
+    ``backbone='mortal'``: Mortal's ResNet ``Brain`` (so an existing Mortal
+    checkpoint can be loaded as the starting point, see ``init_from_mortal``)
+    with the same Hikari heads on its 1024-d feature."""
+
+    def __init__(self, *, version=4, backbone='transformer', dim=256, depth=8, heads=8, dropout=0.0,
+                 conv_channels=192, num_blocks=40, freeze_bn=True):
         super().__init__()
         self.version = version
-        self.config = dict(version=version, dim=dim, depth=depth, heads=heads, dropout=dropout)
-        in_channels = obs_shape(version)[0]
-        # global token 0: policy/value, global token 1: belief
-        self.encoder = TileTransformer(in_channels, dim, depth, heads, n_global=2, dropout=dropout)
-
-        self.discard_head = nn.Linear(dim, 1)
-        self.aka_head = nn.Linear(dim, 1)
-        self.other_head = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, NUM_OTHER))
-        self.value_head = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1 + 4))
-        self.belief_tile_head = nn.Linear(dim, NUM_OPP * (HAND_CLASSES + 1))
-        self.tenpai_head = nn.Linear(dim, NUM_OPP)
+        self.backbone = backbone
+        self.config = dict(version=version, backbone=backbone, dim=dim, depth=depth, heads=heads, dropout=dropout,
+                           conv_channels=conv_channels, num_blocks=num_blocks, freeze_bn=freeze_bn)
+        if backbone == 'transformer':
+            in_channels = obs_shape(version)[0]
+            # global token 0: policy/value, global token 1: belief
+            self.encoder = TileTransformer(in_channels, dim, depth, heads, n_global=2, dropout=dropout)
+            self.discard_head = nn.Linear(dim, 1)
+            self.aka_head = nn.Linear(dim, 1)
+            self.other_head = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, NUM_OTHER))
+            self.value_head = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1 + 4))
+            self.belief_tile_head = nn.Linear(dim, NUM_OPP * (HAND_CLASSES + 1))
+            self.tenpai_head = nn.Linear(dim, NUM_OPP)
+        elif backbone == 'mortal':
+            from model import Brain
+            self.encoder = Brain(version=version, conv_channels=conv_channels, num_blocks=num_blocks)
+            self.encoder.freeze_bn(freeze_bn)
+            feat = 1024
+            self.policy_head = nn.Linear(feat, ACTION_SPACE)
+            self.value_head = nn.Sequential(nn.Linear(feat, 256), nn.GELU(), nn.Linear(256, 1 + 4))
+            self.belief_head = nn.Sequential(
+                nn.Linear(feat, 512), nn.GELU(), nn.Linear(512, NUM_OPP * NUM_TILES * (HAND_CLASSES + 1)),
+            )
+            self.tenpai_head = nn.Linear(feat, NUM_OPP)
+        else:
+            raise ValueError(f'unknown backbone {backbone}')
 
     def forward(self, obs: Tensor, masks: Optional[Tensor] = None, *, with_aux=True) -> Dict[str, Tensor]:
-        tiles, glob = self.encoder(obs)
-        g_pol, g_bel = glob[:, 0], glob[:, 1]
-
-        discard = self.discard_head(tiles).squeeze(-1)                     # (B, 34)
-        aka = self.aka_head(tiles[:, list(AKA_TILES)]).squeeze(-1)          # (B, 3)
-        other = self.other_head(g_pol)                                      # (B, 9)
-        logits = torch.cat((discard, aka, other), dim=-1)
+        b = obs.shape[0]
+        if self.backbone == 'transformer':
+            tiles, glob = self.encoder(obs)
+            g_pol, g_bel = glob[:, 0], glob[:, 1]
+            discard = self.discard_head(tiles).squeeze(-1)                     # (B, 34)
+            aka = self.aka_head(tiles[:, list(AKA_TILES)]).squeeze(-1)          # (B, 3)
+            other = self.other_head(g_pol)                                      # (B, 9)
+            logits = torch.cat((discard, aka, other), dim=-1)
+        else:
+            phi = self.encoder(obs)
+            g_pol = g_bel = phi
+            logits = self.policy_head(phi)
         if masks is not None:
             logits = logits.masked_fill(~masks, -torch.inf)
         out = {'logits': logits}
@@ -130,12 +156,82 @@ class HikariNet(nn.Module):
         v = self.value_head(g_pol)
         out['value'] = v[:, 0]
         out['rank_logits'] = v[:, 1:]
-        b = obs.shape[0]
-        bel = self.belief_tile_head(tiles).view(b, NUM_TILES, NUM_OPP, HAND_CLASSES + 1)
-        out['hand_logits'] = bel[..., :HAND_CLASSES].permute(0, 2, 1, 3)   # (B, 3, 34, 5)
-        out['wait_logits'] = bel[..., HAND_CLASSES].transpose(1, 2)        # (B, 3, 34)
-        out['tenpai_logits'] = self.tenpai_head(g_bel)                      # (B, 3)
+        if self.backbone == 'transformer':
+            bel = self.belief_tile_head(tiles).view(b, NUM_TILES, NUM_OPP, HAND_CLASSES + 1).transpose(1, 2)
+        else:
+            bel = self.belief_head(phi).view(b, NUM_OPP, NUM_TILES, HAND_CLASSES + 1)
+        out['hand_logits'] = bel[..., :HAND_CLASSES]                         # (B, 3, 34, 5)
+        out['wait_logits'] = bel[..., HAND_CLASSES]                          # (B, 3, 34)
+        out['tenpai_logits'] = self.tenpai_head(g_bel)                       # (B, 3)
         return out
+
+
+def load_mortal(state_file, device='cpu'):
+    """Returns (Brain, DQN, version) from a Mortal checkpoint."""
+    from model import Brain, DQN
+    state = torch.load(state_file, weights_only=True, map_location='cpu')
+    c = state['config']
+    version = c['control'].get('version', 1)
+    brain = Brain(version=version, conv_channels=c['resnet']['conv_channels'], num_blocks=c['resnet']['num_blocks'])
+    dqn = DQN(version=version)
+    brain.load_state_dict(state['mortal'])
+    dqn.load_state_dict(state['current_dqn'])
+    return brain.to(device).eval(), dqn.to(device).eval(), version, c['resnet']
+
+
+def mortal_net_config(state_file):
+    state = torch.load(state_file, weights_only=True, map_location='cpu')
+    c = state['config']
+    return dict(version=c['control'].get('version', 1), backbone='mortal',
+                conv_channels=c['resnet']['conv_channels'], num_blocks=c['resnet']['num_blocks'])
+
+
+def init_from_mortal(net: 'HikariNet', state_file, q_temperature=0.1):
+    """Copy a Mortal v4 checkpoint into a ``backbone='mortal'`` HikariNet.
+
+    The policy head starts as softmax(Q / q_temperature): Mortal's dueling head
+    is ``q = v + a - mean(a)``, and v / mean(a) are constant over actions, so
+    the advantage rows scaled by 1/T give exactly that policy."""
+    assert net.backbone == 'mortal'
+    brain, dqn, version, _ = load_mortal(state_file)
+    assert version == 4 == net.version, 'only Mortal v4 checkpoints are supported'
+    net.encoder.load_state_dict(brain.state_dict())
+    w, b = dqn.net.weight.data, dqn.net.bias.data
+    with torch.no_grad():
+        net.policy_head.weight.copy_(w[1:] / q_temperature)
+        net.policy_head.bias.copy_(b[1:] / q_temperature)
+    return net
+
+
+class MortalEnsemble(nn.Module):
+    """Policy = mean_i softmax(Q_i / T) over several Mortal checkpoints. Used
+    as the distillation teacher, as the KL anchor and as a table opponent.
+    Exposes the same ``forward(obs, masks, with_aux)`` as HikariNet."""
+
+    def __init__(self, state_files, q_temperature=0.1, device='cpu'):
+        super().__init__()
+        brains, dqns = [], []
+        for f in state_files:
+            brain, dqn, version, _ = load_mortal(f, device)
+            brains.append(brain); dqns.append(dqn)
+        self.brains = nn.ModuleList(brains)
+        self.dqns = nn.ModuleList(dqns)
+        self.version = version
+        self.q_temperature = q_temperature
+        self.requires_grad_(False)
+
+    def train(self, mode=True):
+        return super().train(False)
+
+    @torch.no_grad()
+    def forward(self, obs, masks=None, *, with_aux=False):
+        assert masks is not None
+        probs = 0
+        for brain, dqn in zip(self.brains, self.dqns):
+            q = dqn(brain(obs), masks).float()
+            probs = probs + (q / self.q_temperature).softmax(-1)
+        logits = (probs / len(self.brains)).log()
+        return {'logits': logits.masked_fill(~masks, -torch.inf)}
 
 
 class OracleCritic(nn.Module):
