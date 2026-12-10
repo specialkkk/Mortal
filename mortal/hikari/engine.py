@@ -40,6 +40,7 @@ class HikariEngine:
         # Padding batches to a few fixed sizes lets torch.compile(mode=
         # 'reduce-overhead') capture CUDA graphs instead of recompiling.
         self.batch_buckets = batch_buckets
+        self._pin = None   # reused pinned host buffer for CUDA uploads
         self.fwd = self._fwd
         if compile:
             mode = 'reduce-overhead' if self.device.type == 'cuda' else 'default'
@@ -60,20 +61,31 @@ class HikariEngine:
 
     def _react_batch(self, obs, masks):
         n = len(obs)
-        obs_np = np.stack(obs, axis=0)
-        masks_np = np.stack(masks, axis=0)
+        # libriichi passes one contiguous (N, C, 34) array; lists still work
+        obs_np = obs if isinstance(obs, np.ndarray) else np.stack(obs, axis=0)
+        masks_np = masks if isinstance(masks, np.ndarray) else np.stack(masks, axis=0)
+        size = n
         if self.batch_buckets:
             size = 1 << max(n - 1, 31).bit_length()   # 32, 64, 128, ...
             if size > n:
-                obs_np = np.concatenate((obs_np, np.zeros((size - n, *obs_np.shape[1:]), obs_np.dtype)))
                 pad_mask = np.zeros((size - n, masks_np.shape[1]), masks_np.dtype)
                 pad_mask[:, -1] = True
                 masks_np = np.concatenate((masks_np, pad_mask))
         if self.device.type == 'cuda':
-            # pinned host buffer -> async copy, half the bytes
-            obs_t = torch.from_numpy(obs_np).to(torch.float16).pin_memory().to(self.device, non_blocking=True)
+            # one f32 -> f16 copy into a reused pinned buffer, then an async
+            # upload of half the bytes (no per-call pinned allocation)
+            if self._pin is None or self._pin.shape[0] < size or self._pin.shape[1:] != obs_np.shape[1:]:
+                rows = max(size, 2 * (self._pin.shape[0] if self._pin is not None else 0), 256)
+                self._pin = torch.empty((rows, *obs_np.shape[1:]), dtype=torch.float16, pin_memory=True)
+            buf = self._pin[:size]
+            buf[:n].copy_(torch.from_numpy(obs_np))
+            if size > n:
+                buf[n:].zero_()
+            obs_t = buf.to(self.device, non_blocking=True)
         else:
             obs_t = torch.from_numpy(obs_np)
+            if size > n:
+                obs_t = torch.cat((obs_t, obs_t.new_zeros((size - n, *obs_t.shape[1:]))))
         masks = torch.from_numpy(masks_np).to(self.device)
         logits = self.fwd(obs_t.to(torch.float32) if self.device.type != 'cuda' else obs_t, masks).float()[:n]
         masks = masks[:n]
