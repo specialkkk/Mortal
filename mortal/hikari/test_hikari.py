@@ -330,6 +330,11 @@ def test_small_actor_big_learner(tmp_path):
     state = torch.load(tmp_path / 'latest.pth', weights_only=True)
     assert state['actor_config']['dim'] == 16
     assert run_selfplay(cfg, iterations=1) == 4  # resume restores the actor
+    # per-iteration trust region: a tiny kl_stop stops the policy update early
+    cfg['selfplay']['kl_stop'] = 1e-12
+    assert run_selfplay(cfg, iterations=1) == 5
+    last = json.loads(open(tmp_path / 'metrics.jsonl').readlines()[-1])
+    assert last['policy_early_stop'] and 'iter_kl' in last
     # bc also trains the actor and selfplay picks it up
     from hikari.train import run_bc
     cfg2 = _tiny_cfg(tmp_path / 'b')

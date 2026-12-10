@@ -820,7 +820,13 @@ def run_selfplay(cfg, iterations=None):
         # this iteration (pi_old), not the current learner: with the current
         # (detached) learner the ratio is identically 1, the gate never fires
         # and the KL-targeted lr only ever goes up.
-        learner_old = copy.deepcopy(net).eval().requires_grad_(False) if actor is not None else None
+        # With kl_stop the same snapshot gives the exact per-iteration
+        # KL(pi_old || pi) for early stopping.
+        kl_stop = c.get('kl_stop', 0)
+        learner_old = (copy.deepcopy(net).eval().requires_grad_(False)
+                       if actor is not None or kl_stop else None)
+        policy_stopped = False
+        warmup = it < c.get('critic_warmup_iters', 0)
         net.train(); critic.train()
         if actor is not None:
             actor.train()
@@ -859,15 +865,27 @@ def run_selfplay(cfg, iterations=None):
                 pl, pstats = policy_loss_fn(
                     logits / temperature, ref_logp_a, masks, actions, adv,
                     ratio_clip=lw.get('ratio_clip', 0.5), logit_threshold=lw.get('logit_threshold', 6.0),
+                    **({'max_is_weight': lw['max_is_weight']} if 'max_is_weight' in lw else {}),
                 )
                 ent = entropy(logits, masks)
+                if learner_old is not None:
+                    with torch.no_grad():
+                        iter_kl = kl_to_anchor(ref_logits, logits.detach(), masks)  # KL(pi_old || pi)
+                    extra['iter_kl'] = iter_kl
+                    # per-iteration trust region (PPO-style early stop): once
+                    # the policy has moved kl_stop away from pi_old, only the
+                    # critic / heads keep learning this iteration
+                    if kl_stop and not warmup and not policy_stopped and iter_kl.item() > kl_stop:
+                        policy_stopped = True
+                        log.info(f'iteration {it + 1}: policy early stop at batch {meter.n} (KL {iter_kl.item():.4f} > {kl_stop})')
                 aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
                 # first iterations: only fit the critic / heads so advantages are meaningful
-                pol_w = 0.0 if it < c.get('critic_warmup_iters', 0) else 1.0
+                pol_w = 0.0 if warmup or policy_stopped else 1.0
                 loss = pol_w * (pl - ent_w * ent) + aux
                 if pol_w == 0:
-                    # critic warm-up: value / belief gradients still flow into
-                    # the shared trunk; keep the policy where it started
+                    # critic warm-up / after an early stop: value / belief
+                    # gradients still flow into the shared trunk; keep the
+                    # policy where it is
                     hold = kl_to_anchor(logits, ref_logits, masks)
                     loss = loss + lw.get('warmup_hold_kl', 1.0) * hold
                     stats['hold_kl'] = hold
@@ -920,8 +938,11 @@ def run_selfplay(cfg, iterations=None):
 
         # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
         kl_target = c.get('kl_target', 0)
-        if kl_target and meter.n:
-            kl = abs(metrics.get('approx_kl', 0))
+        record['policy_early_stop'] = policy_stopped
+        # no adaptation during critic warm-up: the policy is held still there,
+        # so a tiny KL would only inflate the lr the policy term starts with
+        if kl_target and meter.n and not warmup:
+            kl = abs(metrics.get('iter_kl', metrics.get('approx_kl', 0)))
             if kl > 2 * kl_target:
                 lr /= 1.5
             elif kl < kl_target / 2:

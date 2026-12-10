@@ -77,7 +77,8 @@ new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x fa
 [loss]
 policy_loss = 'ach'
 ratio_clip = 0.5
-logit_threshold = 6.0
+logit_threshold = 10.0         # warm-started Mortal logits (Q/T) sit above 6 for the top action; 6 gated its positive updates only, so the policy flattened (entropy 0.13 -> 0.89 in one iteration)
+max_is_weight = 10.0           # cap 1/pi_old: noisy positive advantages on rare actions otherwise dominate
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
 entropy_beta = 5e-4
@@ -108,6 +109,7 @@ temperature = 1.0
 self_play_prob = 0.8           # other 20%: your models + past snapshots (PFSP); those are big nets, so slower
 critic_warmup_iters = 5
 kl_target = 0.01
+kl_stop = 0.03                 # per-iteration trust region: stop the policy update once KL(pi_old || pi) > kl_stop
 min_lr = 1e-7
 max_lr = 3e-5
 snapshot_every = 10
