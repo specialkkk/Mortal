@@ -276,7 +276,8 @@ def test_end_to_end(tmp_path):
     cfg2['optim']['new_param_lr_mult'] = 10
     cfg2['teachers'] = {'files': [mortal_ckpt, mortal2], 'q_temperature': 0.1}
     cfg2['selfplay'].update(external_opponents={'m1': mortal_ckpt, 'm2': mortal2}, self_play_prob=0.5, kl_target=0.01)
-    cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1}
+    cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1,
+                    'extra_seeds': 1, 'extra_opponents': {'m2': f'mortal:{mortal2}'}}
     gen_teacher_games(cfg2, 'ensemble', 1, str(run2 / 'teacher'))
     assert len(glob.glob(str(run2 / 'teacher' / '*.json.gz'))) == 4
     cfg2['bc'].update(globs=[str(run2 / 'teacher' / '*.json.gz')], trust_seed=True)
@@ -292,6 +293,11 @@ def test_end_to_end(tmp_path):
     best, _ = load_net(str(run2 / 'best.pth'))
     assert '1' in best.tile_attn
     table = league_eval(cfg2, [f'mortal:{mortal_ckpt}', f'mortal:{mortal2}'], 1, str(run2 / 'le'))
+    from hikari.train import gauntlet
+    passed, res = gauntlet(cfg2, str(run2 / 'best.pth'), [f'mortal:{mortal_ckpt}', f'mortal:{mortal2}'], 1, str(run2 / 'ga'))
+    assert len(res) == 2 and all('verdict' in r for r in res.values())
+    rec = [json.loads(l) for l in open(run2 / 'metrics.jsonl')][-1]
+    assert 'm2' in rec['eval_extra']
     assert len(table) == 2
     net, _ = load_net(str(tmp_path / 'latest.pth'))
     s = evaluate(net, 'mortal', mortal_ckpt, 1, torch.device('cpu'), str(tmp_path / 'eval'))

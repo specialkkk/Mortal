@@ -109,13 +109,18 @@ gen_threads = 'auto'           # concurrent arenas; Rust uses every CPU core ins
 batch_buckets = true           # pad inference batches to 32/64/128/... sizes
 compile_inference = false      # true on Linux/WSL: torch.compile + CUDA graphs for the actor
 [selfplay.external_opponents]
-zeus = 'D:/majhongai/models/zeus.pth'
+# zeus is the final yardstick: kept OUT of the training opponents so the agent
+# cannot just learn to exploit it (it is still the init and one of the teachers).
 Throne_v1 = 'D:/majhongai/models/Throne_v1.pth'
 Throne_v2 = 'D:/majhongai/models/Throne_v2.pth'
-Aegis_v2 = 'D:/majhongai/models/Aegis_v2.pth'
+# Aegis_v2 is held out as well: never trained against, used only to check generalisation.
 Lance_v3 = 'D:/majhongai/models/Lance_v3.pth'
 
 [eval]
 every = 10
 opponent = 'mortal:D:/majhongai/models/zeus.pth'   # your strongest model
 seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result
+extra_seeds = 250              # also checked every eval; promotion blocked if significantly weaker vs any
+[eval.extra_opponents]
+Throne_v2 = 'mortal:D:/majhongai/models/Throne_v2.pth'
+Aegis_v2 = 'mortal:D:/majhongai/models/Aegis_v2.pth'   # held out

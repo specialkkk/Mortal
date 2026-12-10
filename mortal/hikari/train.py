@@ -368,6 +368,27 @@ def verdict(s):
     return 'stronger (not yet significant)' if s['avg_rank'] < 2.5 else 'weaker (not yet significant)'
 
 
+def gauntlet(cfg, ckpt, opponents, seeds, log_dir):
+    """Final acceptance: the candidate against each opponent separately on
+    held-out walls (eval seed key, never used for training). Passing means
+    significantly stronger than the first (reference) opponent and not
+    significantly weaker than any other."""
+    device = torch.device(cfg['device'])
+    net = ckpt if ckpt.startswith('mortal:') else load_net(ckpt, device)[0]
+    results = {}
+    for spec in opponents:
+        kind, p = spec.split(':', 1)
+        s = evaluate(net, kind, p, seeds, device, path.join(log_dir, path.basename(p)))
+        s['verdict'] = verdict(s)
+        results[spec] = s
+        print(f'{path.basename(p):<20} {format_summary(s)} -> {s["verdict"]}')
+    ref = results[opponents[0]]['verdict']
+    passed = ref == 'STRONGER (significant)' and all(
+        r['verdict'] != 'WEAKER (significant)' for r in results.values())
+    print('GAUNTLET', 'PASSED' if passed else 'NOT PASSED')
+    return passed, results
+
+
 def league_eval(cfg, specs, seeds, log_dir):
     """Round robin: every model plays 1v3 against three copies of every other
     model on the same walls. Lower avg rank = stronger."""
@@ -628,7 +649,19 @@ def run_selfplay(cfg, iterations=None):
             s['verdict'] = verdict(s)
             record['eval'] = s
             log.info(f'eval iter {it}: {format_summary(s)} -> {s["verdict"]}')
-            if s['avg_rank'] < best['avg_rank']:
+            # anti-overfitting: also check models the reference is not, and
+            # refuse to promote a candidate that got significantly worse
+            # against any of them while improving against the reference
+            extra_ok = True
+            for name, spec in ev.get('extra_opponents', {}).items():
+                k2, p2 = spec.split(':', 1)
+                s2 = evaluate(play_net(), k2, p2, ev.get('extra_seeds', 250), device,
+                              path.join(run_dir, f'eval_games_{name}'))
+                s2['verdict'] = verdict(s2)
+                record.setdefault('eval_extra', {})[name] = s2
+                log.info(f'eval iter {it} vs {name}: {format_summary(s2)} -> {s2["verdict"]}')
+                extra_ok &= s2['verdict'] != 'WEAKER (significant)'
+            if s['avg_rank'] < best['avg_rank'] and extra_ok:
                 best = {'avg_rank': s['avg_rank'], 'iteration': it, 'eval': s}
                 save_ckpt(path.join(run_dir, 'best.pth'), play_net(), critic, iteration=it)
                 with open(best_file, 'w') as f:
@@ -692,6 +725,11 @@ def main(argv=None):
     le.add_argument('models', nargs='+', help='mortal:/path or hikari:/path')
     le.add_argument('--seeds', type=int, default=250)
     le.add_argument('--log-dir', default='league_eval_games')
+    ga = sub.add_parser('gauntlet', help='final acceptance vs reference model and others')
+    ga.add_argument('--ckpt', required=True)
+    ga.add_argument('opponents', nargs='+', help='first one is the reference, e.g. mortal:/path/zeus.pth')
+    ga.add_argument('--seeds', type=int, default=2500)
+    ga.add_argument('--log-dir', default='gauntlet_games')
     ev = sub.add_parser('eval')
     ev.add_argument('--ckpt', required=True, help='hikari checkpoint, or mortal:/path')
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
@@ -704,6 +742,8 @@ def main(argv=None):
     elif args.cmd == 'train-grp':
         from .grp import train_grp
         train_grp(args.globs, args.out, steps=args.steps, device=cfg['device'])
+    elif args.cmd == 'gauntlet':
+        gauntlet(cfg, args.ckpt, args.opponents, args.seeds, args.log_dir)
     elif args.cmd == 'league-eval':
         league_eval(cfg, args.models, args.seeds, args.log_dir)
     elif args.cmd == 'gen-teacher':

@@ -111,13 +111,18 @@ batch_buckets = true           # pad inference batches to 32/64/128/... sizes
 compile_inference = true       # torch.compile + CUDA graphs for the actors
 actor_devices = 'auto'         # every visible GPU runs arenas; learner on `device`
 [selfplay.external_opponents]
-zeus = '/root/data/hikari/models/zeus.pth'
+# zeus is the final yardstick: kept OUT of the training opponents so the agent
+# cannot just learn to exploit it (it is still the init and one of the teachers).
 Throne_v1 = '/root/data/hikari/models/Throne_v1.pth'
 Throne_v2 = '/root/data/hikari/models/Throne_v2.pth'
-Aegis_v2 = '/root/data/hikari/models/Aegis_v2.pth'
+# Aegis_v2 is held out as well: never trained against, used only to check generalisation.
 Lance_v3 = '/root/data/hikari/models/Lance_v3.pth'
 
 [eval]
 every = 10
 opponent = 'mortal:/root/data/hikari/models/zeus.pth'   # your strongest model
 seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result
+extra_seeds = 250              # also checked every eval; promotion blocked if significantly weaker vs any
+[eval.extra_opponents]
+Throne_v2 = 'mortal:/root/data/hikari/models/Throne_v2.pth'
+Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out

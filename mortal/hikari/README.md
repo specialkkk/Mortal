@@ -234,3 +234,19 @@ HIKARI_CN=1 bash hikari/cloud/setup.sh /root/data/hikari   # 国内镜像；Rust
 python -m hikari.train -c hikari/cloud/config.cloud.toml eval --ckpt /root/data/hikari/runs/hikari/best.pth \
     --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 12500
 ```
+
+### 防止过拟合 zeus
+
+* **zeus 不进训练对手池**：它只作为初始权重和老师之一，训练中从不和它对打，模型没法专门学「怎么剥削 zeus」。
+* **Aegis_v2 也留出**：既不进对手池也不作老师，只用来检查泛化。
+* **评估用留出的牌山**：评估的种子键和训练完全不同，不会在训练见过的牌山上测。
+* **晋级要过两关**：每次评估除了对 zeus，还要对 Throne_v2 和留出的 Aegis_v2 各打 1,000 个半庄；
+  对任何一个显著变弱，就算对 zeus 进步了也不更新 `best.pth`。
+* **最终验收 `gauntlet`**：对 zeus 显著更强，且对其它模型都不显著更弱，才算通过。
+
+```bash
+python -m hikari.train -c hikari/cloud/config.cloud.toml gauntlet --ckpt /root/data/hikari/runs/hikari/best.pth --seeds 12500 \
+    mortal:/root/data/hikari/models/zeus.pth mortal:/root/data/hikari/models/Aegis_v2.pth \
+    mortal:/root/data/hikari/models/Throne_v1.pth mortal:/root/data/hikari/models/Throne_v2.pth \
+    mortal:/root/data/hikari/models/Lance_v3.pth
+```
