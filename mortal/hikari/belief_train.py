@@ -50,8 +50,8 @@ from torch.utils.data import DataLoader
 
 from .data import LogDataset, RewardFn, to_device
 from .losses import belief_loss, masked_log_softmax
-from .model import (HikariNet, OracleCritic, belief_targets, init_from_mortal, mortal_net_config,
-                    parameter_count)
+from .model import (HikariNet, OracleCritic, belief_targets, belief_targets_full, init_from_mortal,
+                    mortal_net_config, parameter_count)
 
 log = logging.getLogger('hikari')
 
@@ -99,7 +99,80 @@ def head_losses(out, inv, rewards, ranks, w, version=4):
     rank_ce = F.cross_entropy(out['rank_logits'].float(), ranks)
     total = (w['hand'] * hand_ce + w['tenpai'] * tenpai_bce + w['wait'] * wait_bce
              + w['value'] * value_mse + w['rank'] * rank_ce)
-    return total, dict(hand_ce=hand_ce, tenpai_bce=tenpai_bce, wait_bce=wait_bce, value_mse=value_mse, rank_ce=rank_ce)
+    st = dict(hand_ce=hand_ce, tenpai_bce=tenpai_bce, wait_bce=wait_bce, value_mse=value_mse, rank_ce=rank_ce)
+    if 'furiten_logits' in out:
+        # furiten only matters (and is only well defined) for tenpai opponents
+        furiten = belief_targets_full(inv, version)['furiten']
+        st['furiten_bce'] = F.binary_cross_entropy_with_logits(
+            out['furiten_logits'].float(), furiten, weight=tenpai, reduction='sum') / tenpai.sum().clamp_min(1)
+        total = total + w.get('furiten', 0.5) * st['furiten_bce']
+    return total, st
+
+
+@torch.no_grad()
+def _collect_logits(net, files, device, version, trust_seed, batch_size, max_samples):
+    """Raw (temperature 1) head logits and labels on held-out games."""
+    ad = net.belief_adapter
+    saved = ad.temps.clone()
+    ad.temps.fill_(1.0)
+    keys = ('hand_logits', 'tenpai_logits', 'wait_logits', 'furiten_logits')
+    outs, tg, n = {k: [] for k in keys}, {k: [] for k in ('hand', 'tenpai', 'waits', 'furiten')}, 0
+    loader = DataLoader(LogDataset(files, version=version, trust_seed=trust_seed, shuffle_buffer=False),
+                        batch_size=batch_size)
+    for batch in loader:
+        obs, inv, _, masks, _, _ = to_device(batch, device)
+        o = net(obs, masks)
+        t = belief_targets_full(inv, version)
+        for k in keys:
+            outs[k].append(o[k].float().cpu())
+        for k in tg:
+            tg[k].append(t[k].float().cpu())
+        n += obs.shape[0]
+        if n >= max_samples:
+            break
+    ad.temps.copy_(saved)
+    return {k: torch.cat(v) for k, v in outs.items()}, {k: torch.cat(v) for k, v in tg.items()}
+
+
+def _fit_temperature(nll_of_scaled, init=1.0):
+    """argmin_T NLL(logits / T) with T = exp(t), by LBFGS on t."""
+    t = torch.tensor([math.log(init)], requires_grad=True)
+    opt = torch.optim.LBFGS([t], lr=0.5, max_iter=100, line_search_fn='strong_wolfe')
+
+    def closure():
+        opt.zero_grad()
+        loss = nll_of_scaled(t.exp())
+        loss.backward()
+        return loss
+    opt.step(closure)
+    return float(t.detach().exp().clamp(0.2, 5.0))
+
+
+def calibrate_temperatures(net, files, device, version, trust_seed, batch_size=512, max_samples=50000):
+    """Post-hoc temperature scaling (Guo et al., 2017) of the hand, tenpai,
+    wait and furiten logits on held-out games. It cannot change any ranking
+    (AUC, top-k), only the calibration of the probabilities the search samples
+    from. Returns the fitted temperatures and the NLLs before / after."""
+    o, y = _collect_logits(net, files, device, version, trust_seed, batch_size, max_samples)
+    hand = y['hand'].long()
+    tp = y['tenpai'] > 0.5
+    nll = {
+        'hand': lambda T: F.cross_entropy((o['hand_logits'] / T).reshape(-1, 5), hand.reshape(-1)),
+        'tenpai': lambda T: F.binary_cross_entropy_with_logits(o['tenpai_logits'] / T, y['tenpai']),
+        'wait': lambda T: F.binary_cross_entropy_with_logits(o['wait_logits'][tp] / T, y['waits'][tp]),
+        'furiten': lambda T: F.binary_cross_entropy_with_logits(o['furiten_logits'][tp] / T, y['furiten'][tp]),
+    }
+    temps, report = [], {}
+    for name in ('hand', 'tenpai', 'wait', 'furiten'):
+        if name in ('wait', 'furiten') and tp.sum() < 50:
+            temps.append(1.0)
+            continue
+        T = _fit_temperature(nll[name])
+        with torch.no_grad():
+            report[name] = dict(T=T, nll_before=float(nll[name](torch.tensor(1.0))), nll_after=float(nll[name](torch.tensor(T))))
+        temps.append(T)
+    net.belief_adapter.temps.copy_(torch.tensor(temps))
+    return report
 
 
 @torch.no_grad()
@@ -139,12 +212,14 @@ def main(argv=None):
     ap.add_argument('--adapter-value', action='store_true',
                     help='value / rank from the per-tile adapter instead of value_head(phi)')
     ap.add_argument('--no-critic', action='store_true', help='do not train the oracle critic')
+    ap.add_argument('--no-calibrate', action='store_true',
+                    help='skip post-hoc temperature scaling on the validation games (belief-tap tiles only)')
     ap.add_argument('--critic-dim', type=int, default=192)
     ap.add_argument('--critic-depth', type=int, default=4)
     ap.add_argument('--q-temperature', type=float, default=0.1)
     ap.add_argument('--grp', help='GRP checkpoint: value target = change of expected placement points')
     ap.add_argument('--pts', default='6,3,0,-9')
-    ap.add_argument('--weights', default='hand=1,tenpai=1,wait=1,value=0.5,rank=0.1,critic=0.5')
+    ap.add_argument('--weights', default='hand=1,tenpai=1,wait=1,furiten=0.5,value=0.5,rank=0.1,critic=0.5')
     ap.add_argument('--player-names', nargs='*', help='only learn from these seats (default: all)')
     ap.add_argument('--no-trust-seed', action='store_true')
     ap.add_argument('--val-frac', type=float, default=0.05)
@@ -293,6 +368,12 @@ def main(argv=None):
         if not torch.equal(after, probe_logits):
             raise RuntimeError('policy logits changed although the trunk is frozen')
         log.info('policy check: logits on the probe batch are unchanged (frozen trunk)')
+    if net.belief_tap == 'tiles' and val_files and not args.no_calibrate:
+        rep = calibrate_temperatures(net, val_files, device, version, trust_seed, args.batch_size, args.val_samples)
+        log.info('temperature scaling: ' + ', '.join(
+            f'{k} T={v["T"]:.3f} nll {v["nll_before"]:.4f}->{v["nll_after"]:.4f}' for k, v in rep.items()))
+        with open(metrics_file, 'a') as f:
+            f.write(json.dumps({'temperature_scaling': rep}) + '\n')
     save(steps)
     s = validate('final')
     log.info(f'saved {args.out} after {steps} steps')

@@ -157,7 +157,8 @@ class BeliefAdapter(nn.Module):
     plus one global token (initialised from the policy feature) produces
 
     * per opponent and tile: 5 hand-count logits + 1 wait logit,
-    * per opponent: a tenpai logit (from the global token),
+    * per opponent: a tenpai logit and a furiten-given-tenpai logit (from the
+      global token; a furiten opponent cannot ron, which matters for deal-in risk),
     * an optional value / rank estimate (also from the global token).
 
     It only reads the trunk, so training it with the trunk frozen leaves the
@@ -172,8 +173,11 @@ class BeliefAdapter(nn.Module):
         self.blocks = nn.ModuleList(Block(dim, heads, NUM_TILES + 1) for _ in range(depth))
         self.ln = nn.LayerNorm(dim)
         self.tile_out = nn.Linear(dim, NUM_OPP * (HAND_CLASSES + 1))
-        self.tenpai_out = nn.Linear(dim, NUM_OPP)
+        self.tenpai_out = nn.Linear(dim, NUM_OPP * 2)
         self.value_out = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 1 + 4))
+        # post-hoc temperature scaling (hand, tenpai, wait, furiten), fitted on
+        # held-out games by ``belief_train`` after training; 1 = no scaling
+        self.register_buffer('temps', torch.ones(4))
 
     def forward(self, tile_map: Tensor, phi: Tensor):
         b = tile_map.shape[0]
@@ -185,7 +189,11 @@ class BeliefAdapter(nn.Module):
         x = self.ln(x)
         g, t = x[:, 0], x[:, 1:]
         bel = self.tile_out(t).view(b, NUM_TILES, NUM_OPP, HAND_CLASSES + 1).transpose(1, 2)
-        return bel, self.tenpai_out(g), self.value_out(g)
+        tf = self.tenpai_out(g).view(b, 2, NUM_OPP)
+        temps = self.temps.to(bel.dtype)
+        hand = bel[..., :HAND_CLASSES] / temps[0]
+        wait = bel[..., HAND_CLASSES] / temps[2]
+        return hand, wait, tf[:, 0] / temps[1], tf[:, 1] / temps[3], self.value_out(g)
 
 
 class HikariNet(nn.Module):
@@ -266,19 +274,19 @@ class HikariNet(nn.Module):
             return out
 
         v = self.value_head(g_pol)
-        tenpai = None
+        tenpai = hand = wait = None
         if self.backbone == 'transformer':
             bel = self.belief_tile_head(tiles).view(b, NUM_TILES, NUM_OPP, HAND_CLASSES + 1).transpose(1, 2)
         elif self.belief_tap == 'tiles':
-            bel, tenpai, v_ad = self.belief_adapter(tile_map, phi)
+            hand, wait, tenpai, out['furiten_logits'], v_ad = self.belief_adapter(tile_map, phi)
             if self.adapter_value:
                 v = v_ad
         else:
             bel = self.belief_head(phi).view(b, NUM_OPP, NUM_TILES, HAND_CLASSES + 1)
         out['value'] = v[:, 0]
         out['rank_logits'] = v[:, 1:]
-        out['hand_logits'] = bel[..., :HAND_CLASSES]                         # (B, 3, 34, 5)
-        out['wait_logits'] = bel[..., HAND_CLASSES]                          # (B, 3, 34)
+        out['hand_logits'] = bel[..., :HAND_CLASSES] if hand is None else hand   # (B, 3, 34, 5)
+        out['wait_logits'] = bel[..., HAND_CLASSES] if wait is None else wait    # (B, 3, 34)
         out['tenpai_logits'] = self.tenpai_head(g_bel) if tenpai is None else tenpai   # (B, 3)
         return out
 

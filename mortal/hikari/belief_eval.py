@@ -88,7 +88,7 @@ class _Pool:
 class CalibrationMeter:
     def __init__(self, max_rows=2_000_000, seed=0):
         rng = np.random.default_rng(seed)
-        self.pools = {k: _Pool(max_rows, rng) for k in ('tenpai', 'wait', 'dealin')}
+        self.pools = {k: _Pool(max_rows, rng) for k in ('tenpai', 'wait', 'furiten', 'dealin')}
         self.sums = {}
         self.hand_counts = np.zeros((34, 5), dtype=np.float64)
 
@@ -135,6 +135,13 @@ class CalibrationMeter:
                           wait_top3=(hit[:, :3].sum(-1) > 0).sum(), wait_top5=(hit.sum(-1) > 0).sum(),
                           wait_recall3=(hit[:, :3].sum(-1) / wy.sum(-1)).sum())
 
+        # --- furiten, over tenpai (sample, opp) pairs
+        if 'furiten_logits' in out and tp.any():
+            fl, fy = f(out['furiten_logits'])[tp], furi[tp]
+            self.pools['furiten'].add(fl, fy)
+            self._acc(furiten_nll=F.binary_cross_entropy_with_logits(fl, fy, reduction='sum'), furiten_n=fy.numel(),
+                      furiten_pos=fy.sum())
+
         # --- deal-in risk per legal discard kind
         legal = masks[:, :34].clone()
         for a, k in enumerate(AKA_KIND):
@@ -142,6 +149,8 @@ class CalibrationMeter:
         rows = legal.any(-1)
         if rows.any():
             log_pq = F.logsigmoid(ten_l).unsqueeze(-1) + F.logsigmoid(wait_l)   # (B, 3, 34)
+            if 'furiten_logits' in out:   # a furiten opponent cannot ron
+                log_pq = log_pq + F.logsigmoid(-f(out['furiten_logits'])).unsqueeze(-1)
             log_safe = _log1mexp(log_pq).sum(1)                                # log(1 - risk)
             log_risk = _log1mexp(log_safe)
             risk = -torch.expm1(log_safe)
@@ -193,6 +202,12 @@ class CalibrationMeter:
         r['wait_auc'] = auc(ws, wy)
         r['wait_nll'] = d('wait_nll', 'wait_n')
 
+        if s.get('furiten_n'):
+            fs, fy = self.pools['furiten'].arrays()
+            r['furiten_rate'] = d('furiten_pos', 'furiten_n')
+            r['furiten_nll'] = d('furiten_nll', 'furiten_n')
+            r['furiten_auc'] = auc(fs, fy)
+
         ds, dy = self.pools['dealin'].arrays()
         r['dealin_auc'] = auc(ds, dy)
         r['dealin_nll'] = d('dealin_nll', 'dealin_n')
@@ -238,6 +253,7 @@ ROWS = [
     ('tenpai_brier', '听牌 Brier'), ('tenpai_auc', '听牌 AUC'), ('tenpai_ece', '听牌 ECE'),
     ('wait_top1', '待牌 top1 命中'), ('wait_top3', '待牌 top3 命中'), ('wait_top5', '待牌 top5 命中'),
     ('wait_recall3', '待牌 top3 召回'), ('wait_auc', '待牌 AUC'), ('wait_nll', '待牌 NLL'),
+    ('furiten_rate', '听牌家振听率'), ('furiten_nll', '振听 NLL'), ('furiten_auc', '振听 AUC'),
     ('dealin_rate', '放铳牌比例 (合法打牌)'), ('dealin_auc', '放铳 AUC'), ('dealin_nll', '放铳 NLL'),
     ('dealin_ece', '放铳 ECE'), ('chosen_dealin_rate', '策略所选牌 放铳率'),
     ('chosen_dealin_pred', '策略所选牌 预测风险'), ('safest_dealin_rate', '最安全牌 放铳率'),

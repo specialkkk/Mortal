@@ -71,6 +71,19 @@ def test_belief_train_frozen_trunk(teacher_games):
             assert torch.equal(p, q), n
     log = [json.loads(l) for l in open(str(d / 'run' / 'belief.metrics.jsonl'))]
     assert any('hand_ce' in r for r in log)
+    assert any('furiten_bce' in r for r in log)
+    assert any('temperature_scaling' in r for r in log)
+    assert 'furiten_logits' in net(torch.zeros(1, *obs_shape(4)))
+
+
+def test_temperature_scaling_recovers_overconfidence():
+    from hikari.belief_train import _fit_temperature
+    import torch.nn.functional as F
+    g = torch.Generator().manual_seed(0)
+    z = torch.randn(20000, generator=g) * 2
+    y = (torch.rand(20000, generator=g) < torch.sigmoid(z)).float()
+    T = _fit_temperature(lambda T: F.binary_cross_entropy_with_logits(3 * z / T, y))
+    assert T == pytest.approx(3.0, rel=0.08)
 
 
 def test_belief_train_small_trunk_lr(teacher_games):
