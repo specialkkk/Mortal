@@ -42,6 +42,17 @@ attn_after_blocks = [8, 16, 24]  # zero-initialised tile attention blocks (+7.9M
 attn_heads = 8
 attn_mlp_ratio = 2
 
+[actor]                        # small network plays the self-play games, the big learner learns
+enabled = true                 # false = the learner plays its own games (on-policy, ~3-6x slower)
+backbone = 'mortal'            # 256 ch x 12 blocks: ~1/8 of the learner's compute per position
+conv_channels = 256
+num_blocks = 12
+freeze_bn = false
+lr = 3e-4
+warmup_iters = 3               # first iterations are played by the learner while the actor is distilled
+rho_bar = 1.0                  # V-trace truncation of pi_learner / pi_actor
+distill_weight = 1.0
+
 [critic]
 dim = 192
 depth = 4
@@ -93,7 +104,7 @@ save_every = 2000
 seeds_per_iter = 250           # 1,000 hanchans per iteration
 batch_size = 512
 temperature = 1.0
-self_play_prob = 0.5           # other half: your models + past snapshots (PFSP)
+self_play_prob = 0.8           # other 20%: your models + past snapshots (PFSP); those are big nets, so slower
 critic_warmup_iters = 5
 kl_target = 0.01
 min_lr = 1e-7

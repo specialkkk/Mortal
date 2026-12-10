@@ -309,3 +309,31 @@ def test_end_to_end(tmp_path):
     net, _ = load_net(str(tmp_path / 'latest.pth'))
     s = evaluate(net, 'mortal', mortal_ckpt, 1, torch.device('cpu'), str(tmp_path / 'eval'))
     assert s['games'] == 4
+
+
+def test_small_actor_big_learner(tmp_path):
+    """A small actor plays the games, the learner is trained off-policy on
+    them and distilled into the actor; the first iteration is played by the
+    learner (warm-up)."""
+    from hikari.train import run_selfplay, load_net
+    cfg = _tiny_cfg(tmp_path)
+    cfg['selfplay'].update(self_play_prob=1.0)
+    cfg['actor'] = {'backbone': 'transformer', 'dim': 16, 'depth': 1, 'heads': 2, 'warmup_iters': 1, 'lr': 1e-3}
+    cfg['selfplay']['seeds_per_iter'] = 1
+    assert run_selfplay(cfg, iterations=3) == 3
+    recs = [json.loads(l) for l in open(tmp_path / 'metrics.jsonl')]
+    assert [r['games_by'] for r in recs] == ['learner', 'actor', 'actor']
+    assert all('actor_kl' in r and 'rho' in r for r in recs)
+    state = torch.load(tmp_path / 'latest.pth', weights_only=True)
+    assert state['actor_config']['dim'] == 16
+    assert run_selfplay(cfg, iterations=1) == 4  # resume restores the actor
+    # bc also trains the actor and selfplay picks it up
+    from hikari.train import run_bc
+    cfg2 = _tiny_cfg(tmp_path / 'b')
+    cfg2['actor'] = dict(cfg['actor'], warmup_iters=0)
+    cfg2['bc']['globs'] = [str(tmp_path / 'games*' / '*' / '*.json.gz')]
+    assert run_bc(cfg2) == 3
+    assert torch.load(tmp_path / 'b' / 'bc.pth', weights_only=True)['actor'] is not None
+    cfg2['selfplay'].update(self_play_prob=1.0)
+    assert run_selfplay(cfg2, iterations=1) == 1
+    assert json.loads(open(tmp_path / 'b' / 'metrics.jsonl').readlines()[-1])['games_by'] == 'actor'

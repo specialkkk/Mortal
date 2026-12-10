@@ -59,6 +59,22 @@ def build_teacher(cfg, device):
     return ens.to(device)
 
 
+ACTOR_TRAIN_KEYS = ('enabled', 'lr', 'warmup_iters', 'rho_bar', 'distill_weight')
+
+
+def build_actor(cfg, net, device):
+    """Optional small self-play network ([actor] section); (None, None) if off."""
+    acfg = cfg.get('actor') or {}
+    if not acfg.get('enabled', bool(acfg)):
+        return None, None
+    model = {k: v for k, v in acfg.items() if k not in ACTOR_TRAIN_KEYS}
+    model.setdefault('version', net.version)
+    actor = HikariNet(**model).to(device)
+    opt = torch.optim.AdamW(actor.parameters(), lr=acfg.get('lr', 3e-4), weight_decay=0.01)
+    log.info(f'small actor: {parameter_count(actor):,} params (learner {parameter_count(net):,})')
+    return actor, opt
+
+
 def soft_ce(logits, teacher_logits, masks):
     p = teacher_logits.softmax(-1)
     logq = logits.masked_fill(~masks, -torch.inf).log_softmax(-1).masked_fill(~masks, 0.)
@@ -257,6 +273,7 @@ def run_bc(cfg):
     loader = make_loader(c, files, cfg, make_reward_fn(cfg), c.get('player_names') or None, trust_seed=c.get('trust_seed', False))
     amp = device.type == 'cuda' and cfg.get('amp', True)
     teacher = build_teacher(cfg, device) if c.get('soft_targets', True) else None
+    actor, actor_opt = build_actor(cfg, net, device)
 
     steps, meter = 0, Meter()
     max_steps = c.get('max_steps', 0)
@@ -265,8 +282,9 @@ def run_bc(cfg):
         obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
             out = train_net(obs, masks)
-            if teacher is not None:
-                bc_ce = soft_ce(out['logits'].float(), teacher(obs, masks)['logits'].float(), masks)
+            t_logits = teacher(obs, masks)['logits'].float() if teacher is not None else None
+            if t_logits is not None:
+                bc_ce = soft_ce(out['logits'].float(), t_logits, masks)
             else:
                 bc_ce = torch.nn.functional.cross_entropy(out['logits'].float(), actions)
             aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
@@ -277,6 +295,16 @@ def run_bc(cfg):
         opt.step(); sched.step()
         if ema is not None:
             ema.update(net)
+        if actor is not None:
+            # the small self-play actor learns the same targets (teacher, else
+            # the student) so self-play can start on it right away
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                target = t_logits if t_logits is not None else out['logits'].detach().float()
+                a_ce = soft_ce(actor(obs, masks, with_aux=False)['logits'].float(), target, masks)
+            actor_opt.zero_grad(set_to_none=True)
+            a_ce.backward()
+            actor_opt.step()
+            stats['actor_ce'] = a_ce.detach()
         with torch.no_grad():
             acc = (out['logits'].argmax(-1) == actions).float().mean()
         meter.add({'bc_ce': bc_ce, 'acc': acc, **stats})
@@ -287,11 +315,13 @@ def run_bc(cfg):
             write_metrics(run_dir, {'stage': 'bc', 'step': steps, **m})
         if steps % c.get('save_every', 1000) == 0:
             save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps,
-                      ema=ema.net.state_dict() if ema else None)
+                      ema=ema.net.state_dict() if ema else None,
+                      actor=actor.state_dict() if actor is not None else None)
         if max_steps and steps >= max_steps:
             break
     save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps,
-              ema=ema.net.state_dict() if ema else None)
+              ema=ema.net.state_dict() if ema else None,
+              actor=actor.state_dict() if actor is not None else None)
     if ema is not None:  # the averaged weights are the deliverable
         save_ckpt(path.join(run_dir, 'bc_ema.pth'), ema.net, critic)
     log.info(f'bc finished after {steps} steps')
@@ -448,6 +478,11 @@ def run_selfplay(cfg, iterations=None):
 
     net, critic = build_models(cfg, device)
     opt = build_optimizer(cfg, net, critic)
+    # Optional small actor: a cheap network plays the self-play games, the big
+    # learner is trained on them (off-policy, V-trace-style correction) and is
+    # distilled into the actor after every batch.
+    acfg = cfg.get('actor') or {}
+    actor, actor_opt = build_actor(cfg, net, device)
     latest = path.join(run_dir, 'latest.pth')
     bc_file = path.join(run_dir, 'bc.pth')
     it, seed_cursor, lr, ema_state = 0, 0, None, None
@@ -464,10 +499,17 @@ def run_selfplay(cfg, iterations=None):
         lr = state.get('lr')
         ema_state = state.get('ema')
         ent_w = state.get('ent_w', ent_w)
+        if actor is not None and state.get('actor'):
+            actor.load_state_dict(state['actor'])
+            if state.get('actor_opt'):
+                actor_opt.load_state_dict(state['actor_opt'])
         log.info(f'resumed from iteration {it}')
     elif path.exists(bc_file):
         state = torch.load(bc_file, weights_only=True, map_location=device)
         net.load_state_dict(state.get('ema') or state['net']); critic.load_state_dict(state['critic'])
+        if actor is not None and state.get('actor'):
+            actor.load_state_dict(state['actor'])
+            log.info('actor initialised from bc.pth')
         log.info('initialised from bc.pth' + (' (EMA weights)' if state.get('ema') else ''))
     else:
         log.warning('no bc.pth found, starting self-play from scratch')
@@ -518,7 +560,8 @@ def run_selfplay(cfg, iterations=None):
         """Snapshot the current weights and play one iteration's games in a
         background thread (so it overlaps with learning when pipelined)."""
         nonlocal seed_cursor
-        behaviour = copy.deepcopy(net).eval().requires_grad_(False)
+        use_actor = actor is not None and gen_idx >= acfg.get('warmup_iters', 2)
+        behaviour = copy.deepcopy(actor if use_actor else net).eval().requires_grad_(False)
         opp_name = league.pick()
         if opp_name is not None:
             m = league.members[opp_name]
@@ -542,7 +585,7 @@ def run_selfplay(cfg, iterations=None):
         def job():
             t = time.time()
             rankings, files = selfplay_games(make_engines, game_dir, start, seeds, gen_threads)
-            return rankings, files, opp_name, behaviour, time.time() - t
+            return rankings, files, opp_name, behaviour, time.time() - t, use_actor
 
         return gen_pool.submit(job)
 
@@ -559,7 +602,7 @@ def run_selfplay(cfg, iterations=None):
     while it < end_it:
         t0 = time.time()
         # ---- 1. games for this iteration (already running in the background)
-        rankings, files, opp_name, behaviour, t_gen = pending.result()
+        rankings, files, opp_name, behaviour, t_gen, by_actor = pending.result()
         t_wait = time.time() - t0
         if opp_name is not None:
             s = summarize(rankings)
@@ -573,6 +616,8 @@ def run_selfplay(cfg, iterations=None):
         loader = make_loader(dict(c, num_workers=0) if sp_cache is not None else c,
                              files, cfg, reward_fn, ['trainee'], trust_seed=True)
         net.train(); critic.train()
+        if actor is not None:
+            actor.train()
         meter = Meter()
         anchor_w = lw.get('anchor_kl_weight', 0) * (lw.get('anchor_kl_decay', 1.0) ** it)
         for batch in loader:
@@ -589,8 +634,22 @@ def run_selfplay(cfg, iterations=None):
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                 out = train_net(obs, masks)
                 logits = out['logits'].float()
+                ref_logp_a, extra = old_logp_a, {}
+                if actor is not None:
+                    # The behaviour policy (actor or a learner snapshot during
+                    # warm-up) differs from the learner. Use the current
+                    # learner (detached) as the reference policy and scale the
+                    # advantage by the truncated ratio rho = min(rho_bar,
+                    # pi_learner(a) / pi_behaviour(a)): untruncated, the ACH
+                    # estimate y(a) * A * rho / pi_learner(a) equals the exact
+                    # importance-weighted y(a) * A / pi_behaviour(a).
+                    ref_logp_a = (logits.detach() / temperature).log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+                    rho = (ref_logp_a - old_logp_a).exp()
+                    rho_bar = acfg.get('rho_bar', 1.0)
+                    adv = adv * rho.clamp(max=rho_bar)
+                    extra = {'rho': rho.mean(), 'rho_truncated': (rho > rho_bar).float().mean()}
                 pl, pstats = policy_loss_fn(
-                    logits / temperature, old_logp_a, masks, actions, adv,
+                    logits / temperature, ref_logp_a, masks, actions, adv,
                     ratio_clip=lw.get('ratio_clip', 0.5), logit_threshold=lw.get('logit_threshold', 6.0),
                 )
                 ent = entropy(logits, masks)
@@ -608,12 +667,25 @@ def run_selfplay(cfg, iterations=None):
             opt.step()
             if ema is not None:
                 ema.update(net)
-            meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats})
+            if actor is not None:
+                # distil the learner into the actor on the same batch
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                    a_logits = actor(obs, masks, with_aux=False)['logits'].float()
+                    a_kl = kl_to_anchor(logits.detach(), a_logits, masks)  # KL(learner || actor)
+                actor_opt.zero_grad(set_to_none=True)
+                (acfg.get('distill_weight', 1.0) * a_kl).backward()
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
+                actor_opt.step()
+                with torch.no_grad():
+                    extra['actor_kl'] = a_kl
+                    extra['actor_agree'] = (a_logits.argmax(-1) == logits.argmax(-1)).float().mean()
+            meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats, **extra})
         it += 1
         if not pipeline and it < end_it:
             pending = submit_generation(it)
         metrics = meter.mean()
         record = {'stage': 'selfplay', 'iteration': it, 'opponent': opp_name or 'self', 'samples_batches': meter.n,
+                  'games_by': 'actor' if by_actor else 'learner',
                   'gen_sec': t_gen, 'wait_gen_sec': t_wait, 'total_sec': time.time() - t0,
                   'hanchans_per_hour': 4 * c['seeds_per_iter'] * 3600 / max(time.time() - t0, 1e-6), **metrics}
         if sp_cache is not None:
@@ -639,6 +711,9 @@ def run_selfplay(cfg, iterations=None):
             set_lr(opt, lr)
         record['lr'] = lr
         save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr, ent_w=ent_w,
+                  actor=actor.state_dict() if actor is not None else None,
+                  actor_opt=actor_opt.state_dict() if actor is not None else None,
+                  actor_config=actor.config if actor is not None else None,
                   ema=ema.net.state_dict() if ema else None)
         if it % c.get('snapshot_every', 10) == 0:
             snap = path.join(run_dir, 'snapshots', f'{it:06d}.pth')
