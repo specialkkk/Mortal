@@ -379,8 +379,11 @@ def configure_sp_cache(capacity):
 # * HELDOUT_KEY: final acceptance (eval / gauntlet / compare). best.pth was
 #   *selected* on the panel, so re-testing it there would inherit the
 #   selection bias (winner's curse); acceptance uses walls it never saw.
+# * CONFIRM_START: the target confirmation (eval.target / confirm_seeds) uses
+#   panel-key walls from 200000 on, disjoint from both of the above.
 PANEL_KEY = 0x4B1C
 HELDOUT_KEY = 0x6A0E
+CONFIRM_START = 200000
 
 
 def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=PANEL_KEY, seed_start=100000, pts=None,
@@ -459,7 +462,7 @@ def promotion_eval(net, ev, device, log_dir, best_groups):
 
     Returns (summary, promote, extras)."""
     s = gated_eval(net, ev['opponent'], ev, device, path.join(log_dir, 'eval_games'), reference_groups=best_groups)
-    s['verdict'] = verdict(s)
+    s['verdict'] = verdict(s, ev.get('target'))
     extras = {}
     promote = s['decision'] == 'promote'
     if promote:
@@ -493,18 +496,40 @@ def public(summary):
     return {k: v for k, v in summary.items() if k not in ('groups', 'diag_counts')}
 
 
-def verdict(s):
+def verdict(s, target=None):
     """Success criterion vs the reference (zeus): 1 trainee vs 3 copies of
-    the reference, so an equal player averages exactly 2.5."""
+    the reference, so an equal player averages exactly 2.5. With ``target``
+    (e.g. 2.48) a significant win whose mean also reaches the target is
+    reported as TARGET MET."""
     lo, hi = s['avg_rank_ci95']
     if hi < 2.5:
+        if target is not None and s['avg_rank'] <= target:
+            return 'TARGET MET (significant, <= %.3f)' % target
         return 'STRONGER (significant)'
     if lo > 2.5:
         return 'WEAKER (significant)'
     return 'stronger (not yet significant)' if s['avg_rank'] < 2.5 else 'weaker (not yet significant)'
 
 
-def gauntlet(cfg, ckpt, opponents, seeds, log_dir):
+def confirm_target(net, ev, device, log_dir, screen):
+    """The goal check (eval.target, e.g. avg rank <= 2.48 vs 3x zeus).
+
+    The promotion panel only screens: when a full (not stopped early)
+    screening eval reaches the target, the candidate is re-played on
+    ``confirm_seeds`` fresh walls (CONFIRM_START, never used for screening,
+    promotion or acceptance). Only that independent result can say TARGET
+    MET, so the selection on the panel cannot inflate it."""
+    target = ev.get('target')
+    if target is None or not ev.get('confirm_seeds') or screen.get('stopped_early') or screen['avg_rank'] > target:
+        return None
+    kind, p = ev['opponent'].split(':', 1)
+    c = evaluate(net, kind, p, ev['confirm_seeds'], device, path.join(log_dir, 'eval_games_confirm'),
+                 seed_key=PANEL_KEY, seed_start=CONFIRM_START, pts=ev.get('pts'))
+    c['verdict'] = verdict(c, target)
+    return c
+
+
+def gauntlet(cfg, ckpt, opponents, seeds, log_dir, target=None):
     """Final acceptance: the candidate against each opponent separately on
     held-out walls (eval seed key, never used for training). Passing means
     significantly stronger than the first (reference) opponent and not
@@ -515,11 +540,11 @@ def gauntlet(cfg, ckpt, opponents, seeds, log_dir):
     for spec in opponents:
         kind, p = spec.split(':', 1)
         s = evaluate(net, kind, p, seeds, device, path.join(log_dir, path.basename(p)), seed_key=HELDOUT_KEY)
-        s['verdict'] = verdict(s)
+        s['verdict'] = verdict(s, target if spec == opponents[0] else None)
         results[spec] = public(s)
         print(f'{path.basename(p):<20} {format_summary(s)} {format_eval(s)} -> {s["verdict"]}')
     ref = results[opponents[0]]['verdict']
-    passed = ref == 'STRONGER (significant)' and all(
+    passed = ref.startswith(('STRONGER (significant)', 'TARGET MET')) and all(
         r['verdict'] != 'WEAKER (significant)' for r in results.values())
     print('GAUNTLET', 'PASSED' if passed else 'NOT PASSED')
     return passed, results
@@ -879,6 +904,12 @@ def run_selfplay(cfg, iterations=None):
             if extras:
                 record['eval_extra'] = extras
             log.info(f'eval iter {it}: {format_summary(s)} {format_eval(s)} -> {s["verdict"]}; {s["decision"]}')
+            conf = confirm_target(play_net(), ev, device, run_dir, s)
+            if conf is not None:
+                record['eval_confirm'] = public(conf)
+                log.info(f'confirm iter {it}: {format_summary(conf)} -> {conf["verdict"]}')
+                if conf['verdict'].startswith('TARGET MET'):
+                    save_ckpt(path.join(run_dir, f'target_met_{it:06d}.pth'), play_net(), critic, iteration=it)
             if promote:
                 best = {'avg_rank': s['avg_rank'], 'avg_pt': s['avg_pt'], 'iteration': it, 'eval': public(s)}
                 best_groups = s['groups']
@@ -951,6 +982,7 @@ def main(argv=None):
     ga.add_argument('opponents', nargs='+', help='first one is the reference, e.g. mortal:/path/zeus.pth')
     ga.add_argument('--seeds', type=int, default=2500)
     ga.add_argument('--log-dir', default='gauntlet_games')
+    ga.add_argument('--target', type=float, default=None, help='avg rank goal vs the reference (default: [eval] target)')
     ev = sub.add_parser('eval')
     ev.add_argument('--ckpt', required=True, help='hikari checkpoint, or mortal:/path')
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
@@ -958,6 +990,7 @@ def main(argv=None):
     ev.add_argument('--log-dir', default='eval_games')
     ev.add_argument('--panel', action='store_true',
                     help='play the promotion panel walls instead of the held-out acceptance walls')
+    ev.add_argument('--target', type=float, default=None, help='avg rank goal (default: [eval] target), e.g. 2.48')
     cp = sub.add_parser('compare', help='paired comparison of two models on the same walls')
     cp.add_argument('--a', required=True, help='hikari checkpoint, or mortal:/path')
     cp.add_argument('--b', required=True, help='hikari checkpoint, or mortal:/path')
@@ -973,7 +1006,8 @@ def main(argv=None):
         from .grp import train_grp
         train_grp(args.globs, args.out, steps=args.steps, device=cfg['device'])
     elif args.cmd == 'gauntlet':
-        gauntlet(cfg, args.ckpt, args.opponents, args.seeds, args.log_dir)
+        gauntlet(cfg, args.ckpt, args.opponents, args.seeds, args.log_dir,
+                 args.target if args.target is not None else cfg.get('eval', {}).get('target'))
     elif args.cmd == 'league-eval':
         league_eval(cfg, args.models, args.seeds, args.log_dir)
     elif args.cmd == 'gen-teacher':
@@ -988,7 +1022,7 @@ def main(argv=None):
         kind, p = args.opponent.split(':', 1)
         s = evaluate(net, kind, p, args.seeds, device, args.log_dir,
                      seed_key=PANEL_KEY if args.panel else HELDOUT_KEY)
-        s['verdict'] = verdict(s)
+        s['verdict'] = verdict(s, args.target if args.target is not None else cfg.get('eval', {}).get('target'))
         print(format_summary(s), '->', s['verdict'])
         print(format_eval(s))
         print(json.dumps(public(s)))

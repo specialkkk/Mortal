@@ -151,6 +151,8 @@ promote_z = 1.0
 min_walls = 250
 pts = [90, 45, 0, -135]        # Tenhou Houou placement points: what stable dan measures
 extra_seeds = 250              # 1,000 hanchans per extra opponent
+target = 2.48                  # goal: avg rank <= 2.48 vs 3x zeus (equal = 2.50); TARGET MET only on fresh walls
+confirm_seeds = 3000           # full screening eval <= target -> confirm on 12,000 fresh duplicate hanchans (-> target_met_<iter>.pth)
 [eval.extra_opponents]
 Throne_v2 = 'mortal:D:/majhongai/models/Throne_v2.pth'
 Aegis_v2 = 'mortal:D:/majhongai/models/Aegis_v2.pth'   # held out

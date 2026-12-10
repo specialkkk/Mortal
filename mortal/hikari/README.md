@@ -41,6 +41,11 @@ python -m hikari -c CONFIG <命令> [参数]
 
 最终验收（`eval`、`gauntlet`、`compare`）用**另一组牌山**（`HELDOUT_KEY`），和晋级用的牌山不重叠。
 
+**目标 2.48**（`[eval] target`，PR #1 的 60b0a40）：晋级评估只作初筛；一次**打满**的初筛平均名次 ≤ 2.48 时，
+再在第三组全新牌山（`CONFIRM_START`，不和初筛、晋级、验收重叠）上打 `confirm_seeds` 复核，只有复核结果能判 **TARGET MET**
+（95% 置信区间上限 < 2.50 且均值 ≤ 2.48），通过的权重另存为 `target_met_<iter>.pth`。目标不改变 `best.pth` 的晋级条件。
+`eval` / `gauntlet` 不加 `--target` 时也按配置里的 `target` 判定。
+
 ### 笔记本（Windows，RTX 4090 Laptop）
 
 ```bat
@@ -328,11 +333,13 @@ HIKARI_CN=1 bash hikari/cloud/setup.sh /root/data/hikari   # 国内镜像；Rust
 最终检验对象是 zeus：新模型 1 席对 3 个 zeus，duplicate 牌山轮换座位。实力相同时平均名次正好是 2.50。
 `eval` 和训练中的定期评估都会给出判定：95% 置信区间上限低于 2.50 记为 **STRONGER (significant)**（成功），
 下限高于 2.50 记为 **WEAKER (significant)**（失败），其余是「还不显著」，需要加局数。
-平均名次每差 0.01，大约需要 5 万个半庄才能显著，所以最终验收建议 `--seeds 12500`（5 万个半庄）。
+**目标：对 3 个 zeus 平均名次 ≤ 2.48**（配置里的 `eval.target`）。达到时判定为 **TARGET MET**：95% 置信区间上限低于 2.50，且平均名次不高于 2.48。
+定期评估（1,000 个种子 = 4,000 个半庄，标准误约 0.017）只作初筛；初筛达到 2.48 时，自动在另一批全新牌山上跑 `confirm_seeds` 复核（笔记本 3,000 个种子 = 1.2 万个半庄，云端 5,000 个种子 = 2 万个半庄）。复核通过的权重另存为 `target_met_<iter>.pth`。
+要分辨 0.02 的差距大约需要 1.2–2 万个半庄，所以最终验收建议 `--seeds 5000 --target 2.48`。
 
 ```bash
 python -m hikari.train -c hikari/cloud/config.cloud.toml eval --ckpt /root/data/hikari/runs/hikari/best.pth \
-    --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 12500
+    --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 5000 --target 2.48
 ```
 
 ### 防止过拟合 zeus

@@ -120,3 +120,20 @@ def test_entry_point_dispatch(monkeypatch):
     assert got == {'prism': ['-c', 'x.toml', 'loop', '--games', '4'],
                    'search': ['--config', 'x.toml', '--seeds', '2'],
                    'train': ['-c', 'x.toml', 'selfplay', '--iterations', '1']}
+
+
+def test_target_confirmed_only_on_fresh_walls(monkeypatch):
+    seen = {}
+
+    def fake_eval(net, kind, p, seeds, device, log_dir, **k):
+        seen.update(seeds=seeds, **k)
+        return _summary(None, 2.47, (2.45, 2.49))
+    monkeypatch.setattr(train, 'evaluate', fake_eval)
+    ev = {'opponent': 'mortal:zeus', 'target': 2.48, 'confirm_seeds': 3000}
+    assert train.confirm_target(None, ev, 'cpu', '/tmp', dict(_summary('drop', 2.49), stopped_early=False)) is None
+    assert train.confirm_target(None, ev, 'cpu', '/tmp', dict(_summary('drop', 2.47), stopped_early=True)) is None
+    c = train.confirm_target(None, ev, 'cpu', '/tmp', dict(_summary('promote', 2.47), stopped_early=False))
+    assert c['verdict'].startswith('TARGET MET')
+    assert seen['seeds'] == 3000 and seen['seed_start'] == train.CONFIRM_START
+    assert train.CONFIRM_START >= 100000 + 1000 * 10   # beyond any panel / acceptance range in use
+    assert train.verdict(_summary(None, 2.485, (2.46, 2.499)), 2.48) == 'STRONGER (significant)'
