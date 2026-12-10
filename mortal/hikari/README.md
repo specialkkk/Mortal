@@ -51,7 +51,7 @@ cd D:\majhongai\Mortal-int
 cargo build -p libriichi --lib --release
 copy target\release\riichi.dll mortal\libriichi.pyd
 cd mortal
-python -m pytest hikari -q -k "not end_to_end"          :: 全部单元测试，CPU 约 5 分钟
+python -m pytest hikari -q -k "not end_to_end"          :: 全部测试（54 个），4 核 CPU 约 7 分钟
 
 :: 1) 选基础模型（约半天），按结果改 [init].mortal 和 [teachers]
 python -m hikari -c hikari/config.4090.toml league-eval --seeds 250 mortal:D:/majhongai/models/zeus.pth mortal:D:/majhongai/models/Throne_v2.pth mortal:D:/majhongai/models/Throne_v1.pth mortal:D:/majhongai/models/Aegis_v2.pth mortal:D:/majhongai/models/Lance_v3.pth
