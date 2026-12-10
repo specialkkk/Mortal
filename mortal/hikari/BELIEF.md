@@ -36,10 +36,11 @@ python -m hikari.belief_train --mortal D:/majhongai/models/zeus.pth \
 
 ```bash
 python -m hikari.belief_eval --ckpt runs/belief/zeus_belief.pth --baseline-mortal D:/majhongai/models/zeus.pth \
-    --logs "runs/belief_games/*.json.gz" --max-samples 100000 --device cuda --json runs/belief/calib.json
+    --logs "runs/belief_games/*.json.gz" --val-split 0.05 --max-samples 100000 --device cuda --json runs/belief/calib.json
 ```
 
-验证集最好用另一批种子的牌谱（例如 `gen-teacher --seeds 50` 输出到另一个目录），训练时的 `--val-frac` 是按文件划分的。
+`--val-split 0.05` 只评估训练时按文件留出的那 5%（和 `belief_train --val-frac 0.05` 的默认值、默认种子一致），
+不会把训练过的牌谱算进去。注意 `gen-teacher` 的种子是固定的，再跑一次 `gen-teacher --seeds 50` 得到的是**同样的**牌局，不能当验证集。
 
 **4. 截断的延迟 / 一致性**：
 

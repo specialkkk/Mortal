@@ -283,11 +283,17 @@ def main(argv=None):
     ap.add_argument('--no-trust-seed', action='store_true')
     ap.add_argument('--json')
     ap.add_argument('--baseline-mortal', help='also evaluate this Mortal checkpoint with untrained heads')
+    ap.add_argument('--val-split', type=float, default=0.0,
+                    help='only use the held-out files of hikari.belief_train --val-frac (same value / seed)')
+    ap.add_argument('--split-seed', type=int, default=0)
     a = ap.parse_args(argv)
 
     files = sorted({f for g in a.logs for f in glob.glob(g, recursive=True)})
     if not files:
         ap.error('no log files matched')
+    if a.val_split > 0:
+        from .belief_train import split_files
+        files = split_files(files, a.val_split, a.split_seed)[1]
     device = torch.device(a.device)
     if a.ckpt:
         from .train import load_net
