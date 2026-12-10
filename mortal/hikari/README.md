@@ -222,3 +222,15 @@ HIKARI_CN=1 bash hikari/cloud/setup.sh /root/data/hikari   # 国内镜像；Rust
 `config.cloud.toml` 和 4090 版是同一条流程，区别在于：Linux 下打开 `torch.compile`（训练）和 CUDA Graphs（推理）；
 `actor_devices = 'auto'` 会把对局分到所有可见 GPU 上，训练放在 `device` 指定的卡上，多卡时并行对局数自动设为 GPU 数 × 2；
 每轮 2,000 个半庄，24GB 的 4090/4090D 用 512 的批大小（32GB 以上可以用 1024）。路径默认按仙宫云的数据盘 `/root/data`。RTX 50 系列需要 CUDA 12.8 以上的 PyTorch（`CUDA_WHL=cu128`，脚本默认）。
+
+## 11. 成败标准：对 zeus
+
+最终检验对象是 zeus：新模型 1 席对 3 个 zeus，duplicate 牌山轮换座位。实力相同时平均名次正好是 2.50。
+`eval` 和训练中的定期评估都会给出判定：95% 置信区间上限低于 2.50 记为 **STRONGER (significant)**（成功），
+下限高于 2.50 记为 **WEAKER (significant)**（失败），其余是「还不显著」，需要加局数。
+平均名次每差 0.01，大约需要 5 万个半庄才能显著，所以最终验收建议 `--seeds 12500`（5 万个半庄）。
+
+```bash
+python -m hikari.train -c hikari/cloud/config.cloud.toml eval --ckpt /root/data/hikari/runs/hikari/best.pth \
+    --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 12500
+```

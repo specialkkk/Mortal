@@ -357,6 +357,17 @@ def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
     return summarize(rankings)
 
 
+def verdict(s):
+    """Success criterion vs the reference (zeus): 1 trainee vs 3 copies of
+    the reference, so an equal player averages exactly 2.5."""
+    lo, hi = s['avg_rank_ci95']
+    if hi < 2.5:
+        return 'STRONGER (significant)'
+    if lo > 2.5:
+        return 'WEAKER (significant)'
+    return 'stronger (not yet significant)' if s['avg_rank'] < 2.5 else 'weaker (not yet significant)'
+
+
 def league_eval(cfg, specs, seeds, log_dir):
     """Round robin: every model plays 1v3 against three copies of every other
     model on the same walls. Lower avg rank = stronger."""
@@ -614,8 +625,9 @@ def run_selfplay(cfg, iterations=None):
         if ev.get('every') and it % ev['every'] == 0 and ev.get('opponent'):
             kind, p = ev['opponent'].split(':', 1)
             s = evaluate(play_net(), kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
+            s['verdict'] = verdict(s)
             record['eval'] = s
-            log.info(f'eval iter {it}: {format_summary(s)}')
+            log.info(f'eval iter {it}: {format_summary(s)} -> {s["verdict"]}')
             if s['avg_rank'] < best['avg_rank']:
                 best = {'avg_rank': s['avg_rank'], 'iteration': it, 'eval': s}
                 save_ckpt(path.join(run_dir, 'best.pth'), play_net(), critic, iteration=it)
@@ -703,7 +715,8 @@ def main(argv=None):
         net = args.ckpt if args.ckpt.startswith('mortal:') else load_net(args.ckpt, device)[0]
         kind, p = args.opponent.split(':', 1)
         s = evaluate(net, kind, p, args.seeds, device, args.log_dir)
-        print(format_summary(s))
+        s['verdict'] = verdict(s)
+        print(format_summary(s), '->', s['verdict'])
         print(json.dumps(s))
 
 
