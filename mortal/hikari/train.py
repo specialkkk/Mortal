@@ -826,6 +826,7 @@ def run_selfplay(cfg, iterations=None):
         learner_old = (copy.deepcopy(net).eval().requires_grad_(False)
                        if actor is not None or kl_stop else None)
         policy_stopped = False
+        stop_batch, last_iter_kl = None, None
         warmup = it < c.get('critic_warmup_iters', 0)
         net.train(); critic.train()
         if actor is not None:
@@ -872,11 +873,13 @@ def run_selfplay(cfg, iterations=None):
                     with torch.no_grad():
                         iter_kl = kl_to_anchor(ref_logits, logits.detach(), masks)  # KL(pi_old || pi)
                     extra['iter_kl'] = iter_kl
+                    last_iter_kl = iter_kl.item()
                     # per-iteration trust region (PPO-style early stop): once
                     # the policy has moved kl_stop away from pi_old, only the
                     # critic / heads keep learning this iteration
                     if kl_stop and not warmup and not policy_stopped and iter_kl.item() > kl_stop:
                         policy_stopped = True
+                        stop_batch = meter.n
                         log.info(f'iteration {it + 1}: policy early stop at batch {meter.n} (KL {iter_kl.item():.4f} > {kl_stop})')
                 aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
                 # first iterations: only fit the critic / heads so advantages are meaningful
@@ -939,11 +942,18 @@ def run_selfplay(cfg, iterations=None):
         # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
         kl_target = c.get('kl_target', 0)
         record['policy_early_stop'] = policy_stopped
+        if stop_batch is not None:
+            record['policy_stop_frac'] = stop_batch / max(meter.n, 1)
         # no adaptation during critic warm-up: the policy is held still there,
         # so a tiny KL would only inflate the lr the policy term starts with
         if kl_target and meter.n and not warmup:
-            kl = abs(metrics.get('iter_kl', metrics.get('approx_kl', 0)))
-            if kl > 2 * kl_target:
+            # the KL the policy update actually reached: at the end of the
+            # iteration (the mean over batches is diluted by held batches);
+            # an early stop means the steps were too large for one iteration
+            kl = abs(last_iter_kl if last_iter_kl is not None else metrics.get('approx_kl', 0))
+            if policy_stopped:
+                lr /= 2
+            elif kl > 2 * kl_target:
                 lr /= 1.5
             elif kl < kl_target / 2:
                 lr *= 1.5
