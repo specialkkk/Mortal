@@ -214,6 +214,7 @@ def main(argv=None):
     ap.add_argument('--discards', default='danger', choices=['all', 'danger', 'none'])
     ap.add_argument('--belief', default='model', choices=['model', 'uniform'])
     ap.add_argument('--lam', type=float, default=0.5)
+    ap.add_argument('--world-batch', type=int, default=0, help='adaptive pruning batch; 0 = off (all worlds at once)')
     ap.add_argument('--min-prob', type=float, default=0.02, help='candidate must have at least this policy probability')
     ap.add_argument('--z', type=float, default=1.0)
     ap.add_argument('--grp', help='GRP checkpoint for a placement-aware utility (default: score delta)')
@@ -225,7 +226,7 @@ def main(argv=None):
     torch.set_grad_enabled(False)
     net = load_policy(args, device)
     cfg = SearchConfig(top_k=args.top_k, n_worlds=args.worlds, trigger_max_prob=args.trigger,
-                       search_discards=args.discards, belief=args.belief, lam=args.lam, z=args.z, min_prob=args.min_prob,
+                       search_discards=args.discards, belief=args.belief, lam=args.lam, z=args.z, min_prob=args.min_prob, world_batch=args.world_batch or None,
                        amp=device.type == 'cuda')
     utility = None
     if args.grp:

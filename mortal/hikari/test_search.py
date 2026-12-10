@@ -234,3 +234,17 @@ def test_encode_batch_matches_single():
     for i, (b, p) in enumerate(zip(boards, players)):
         o, m = b.encode_obs(p, 4)
         assert np.array_equal(o, obs_b[i]) and np.array_equal(m, mask_b[i])
+
+
+def test_adaptive_world_batches():
+    net = _tiny_net()
+    cfg = SearchConfig(top_k=3, n_worlds=6, world_batch=2, min_worlds=2, trigger_max_prob=1.01,
+                       search_discards='all', belief='uniform', min_prob=0.0)
+    s = Searcher(net, cfg, seed=3)
+    rng = np.random.default_rng(3)
+    for b, p, obs, mask in random_kyoku((12, 5), rng):
+        if mask[:37].sum() >= 3:
+            break
+    r = s.decide(player_view(b.log(), p), p, obs, mask, force=True)
+    assert r.searched and 2 <= r.worlds <= 6 and mask[r.action]
+    assert np.isfinite(r.q[r.candidates.index(r.policy_action)])

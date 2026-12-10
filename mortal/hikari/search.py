@@ -487,6 +487,9 @@ class SearchConfig:
     rollout_greedy: bool = False
     belief: str = 'model'          # 'model' (belief heads) | 'uniform'
     max_world_tries: int = 3       # sampling attempts per world before giving up
+    world_batch: Optional[int] = None  # adaptive (off by default): roll out this many worlds at a time and
+    min_worlds: int = 8            # ... after min_worlds, drop candidates whose optimistic
+    prune_z: float = 2.0           # ... (prune_z s.e.) improvement cannot beat the policy's choice
     version: int = 4
     amp: bool = False
     # Truncated rollouts: after this many lockstep steps, score unfinished
@@ -575,39 +578,75 @@ class Searcher:
             return res
 
         belief = Belief.from_outputs(out) if cfg.belief == 'model' else Belief.uniform()
-        boards = []
-        for _ in range(cfg.n_worlds):
-            for _ in range(cfg.max_world_tries):
+        K = len(cands)
+        base = cands.index(policy_action)
+        logp = np.log(np.maximum(probs[cands], 1e-8))
+        # optimistic bar a candidate must still be able to clear to be chosen
+        need = np.maximum(0.0, -cfg.lam * (logp - logp[base]))
+        rows, active = [], list(range(K))
+        steps = batches = tried = 0
+        max_tries = cfg.n_worlds * cfg.max_world_tries
+        while len(rows) < cfg.n_worlds and len(active) > 1 and tried < max_tries:
+            boards = []
+            want = min(cfg.world_batch or cfg.n_worlds, cfg.n_worlds - len(rows))
+            while len(boards) < want and tried < max_tries:
+                tried += 1
                 try:
-                    world = sample_world(hist, belief, self.rng)
-                    b = replay(world, hist)
+                    b = replay(sample_world(hist, belief, self.rng), hist)
                     _, m2 = b.encode_obs(me, cfg.version)
                     if not np.array_equal(m2, mask):
                         raise ValueError('mask mismatch')
                     boards.append(b)
-                    break
                 except Exception:
                     continue
-        if not boards:
+            if not boards:
+                break
+            u, st, bt = self.rollout(boards, me, [cands[k] for k in active], ctx)
+            steps += st
+            batches += bt
+            for row in u:
+                full = np.full(K, np.nan)
+                full[active] = row
+                rows.append(full)
+            # adaptive: drop candidates that cannot beat the policy's choice
+            if cfg.world_batch and len(rows) >= cfg.min_worlds:
+                U = np.array(rows)
+                keep = [base]
+                for k in active:
+                    if k == base:
+                        continue
+                    ok = ~np.isnan(U[:, k])
+                    d = U[ok, k] - U[ok, base]
+                    se_k = d.std(ddof=1) / math.sqrt(len(d)) if len(d) > 1 else np.inf
+                    if d.mean() + cfg.prune_z * se_k >= need[k]:
+                        keep.append(k)
+                active = sorted(keep)
+        if not rows:
             res.reason = 'no consistent world'
             res.latency = time.perf_counter() - t0
             return res
 
-        utils, steps, batches = self.rollout(boards, me, cands, ctx)   # (W, K)
-        n = utils.shape[0]
-        q = utils.mean(0)
-        base = cands.index(policy_action)
-        diff = utils - utils[:, [base]]
-        se = diff.std(0, ddof=1) / math.sqrt(n) if n > 1 else np.full(len(cands), np.inf)
-        score = q + cfg.lam * np.log(np.maximum(probs[cands], 1e-8))
+        U = np.array(rows)                                   # (W, K), NaN = pruned
+        n = U.shape[0]
+        q = np.full(K, np.nan)
+        se = np.full(K, np.inf)
+        dmean = np.full(K, -np.inf)
+        for k in range(K):
+            ok = ~np.isnan(U[:, k])
+            q[k] = U[ok, k].mean()
+            d = U[ok, k] - U[ok, base]
+            dmean[k] = d.mean()
+            se[k] = d.std(ddof=1) / math.sqrt(len(d)) if len(d) > 1 else (0.0 if k == base else np.inf)
+        score = dmean + cfg.lam * (logp - logp[base])
+        score[[k for k in range(K) if k not in active]] = -np.inf
         best = int(np.argmax(score))
-        if best != base and not (diff[:, best].mean() > cfg.z * se[best]):
+        if best != base and not (dmean[best] > cfg.z * se[best] and score[best] > 0):
             best = base
         res.action = cands[best]
         res.searched = True
         res.candidates = cands
-        res.q = q.tolist()
-        res.q_se = se.tolist()
+        res.q = [float(x) for x in q]
+        res.q_se = [float(x) for x in se]
         res.prior = probs[cands].tolist()
         res.worlds = n
         res.rollout_steps = steps
