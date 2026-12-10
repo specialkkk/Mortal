@@ -211,3 +211,56 @@ duplicate 牌山（同一牌山 4 个座位轮换，自对弈和评估都有，�
 
 Windows 下编译 libriichi：`cargo build -p libriichi --lib --release`，再把 `target/release/riichi.dll`
 复制成 `mortal/libriichi.pyd`。
+
+## 10. 从开源日麻项目里吸收的做法（`duplicate.py`、熵退火）
+
+调研了 GitHub 上公开的日麻训练方案和论文（Mortal 及其分支 Mortal-Policy、TanyaoDojo、hongdp/LLM_Mahjong、
+kanachan、Akochan、mjx、Mahjax、hydra、RiichiEnv、RiichiLM、Meowjong、windshadow233 的 Suphx 复现、Epsilon，
+以及 Suphx、ACH、VLOG、Mahjax、Meowjong、IJCAI 麻将比赛等论文），只把**有对照实验支撑、且 Hikari 还没有**的做法整合进来。
+
+### 已整合
+
+| 做法 | 来源与证据 | 在 Hikari 里 |
+| --- | --- | --- |
+| 按牌山分组的统计 | TanyaoDojo：置信区间按「同一牌山的 4 局」算，不按单局算；配对后每组标准差约 45 分 | `evaluate()` 现在额外返回每个牌山的天凤点数（`groups`）、按牌山计算的 `avg_pt` 和 95% 置信区间 |
+| 同一牌山配对比较 | TanyaoDojo、LLM_Mahjong：所有比较都在共享牌山上做，结论用标准误表示 | 自对弈评估每次用同一组固定牌山，候选模型和当前 best 逐牌山相减，运气基本抵消 |
+| 序贯晋级门控 | TanyaoDojo：序贯检验和固定 12k 局门槛做出同样的取舍，只用约一半对局 | 每次 250 个牌山，候选比 best 差 2 个标准误就提前停；打满全部牌山、领先 `promote_z` 个标准误才更新 `best.pth`。原来的规则是「历次评估里平均名次最低的那次」，会系统性地选中运气最好的一次 |
+| 以评估目标作为选择标准 | TanyaoDojo：「训练目标必须等于评估目标」，Mahjax 线因为按单局点数训练失败 | best 按天凤凤凰桌点数（+90/+45/0/−135）选，和安定段位一致 |
+| 决策类型诊断 | TanyaoDojo：和 Mortal v4 的差距几乎都在押引（−0.15）和立直判断（−0.18），普通打牌约为 0；LLM_Mahjong：瓶颈在面对立直时的多步弃和 | 每次评估输出和了率、放铳率、立直率、副露率，写进 `metrics.jsonl` |
+| 训练末期熵退火 | LLM_Mahjong exp102：+0.68 ± 0.28 个百分点，全部来自进攻 | `entropy_anneal_start / entropy_anneal_iters / entropy_target_final`，熵目标线性下降，自适应熵系数随之收紧 |
+| `compare` 命令 | 同上 | `python -m hikari.train -c ... compare --a A.pth --b mortal:B.pth --opponent mortal:zeus.pth --seeds 1000`，两个模型在同一批牌山上对同一个对手，给出差值、95% 区间和结论，可以提前停 |
+
+按 TanyaoDojo 测得的每牌山配对标准差 45 分模拟（1,000 个牌山，每次 250 个）：
+
+| 候选真实差距（点/半庄） | 门控用掉的对局 | 门控下被晋级的概率 | 「均值更好就晋级」的概率 |
+| --- | --- | --- | --- |
+| −6 | 42% | 0.00 | 0.00 |
+| −3 | 75% | 0.00 | 0.01 |
+| −1 | 94% | 0.05 | 0.24 |
+| 0 | 97% | 0.14 | 0.48 |
+| +3 | 100% | 0.87 | 0.98 |
+
+也就是说门控主要防止把「其实一样或略差」的权重当成新的 best；省下的对局取决于候选有多差。
+1,000 个牌山能分辨的差距大约是 ±3 点/半庄，更小的差距要上云后加大 `seeds`（TanyaoDojo：0.5 点需要 20 万局以上）。
+
+### 有对照实验、但结论是「没用」或「不适合现在做」的
+
+| 做法 | 证据 | 处理 |
+| --- | --- | --- |
+| Oracle guiding（神谕信息逐渐去掉） | LLM_Mahjong exp68、exp132：−1.28 ± 0.61 个百分点 | 不做策略版神谕蒸馏；神谕 critic 只作基线，保留 |
+| 牌色置换数据增强 | TanyaoDojo：+0.00 ± 0.60 | 不做 |
+| 放大网络 | LLM_Mahjong：同类网络放大 5.7 倍只有 +0.41 ± 0.60；TanyaoDojo：+v4 大小网络 −0.18 | 先不放大；换网络**类型**（CNN→ConvFormer，+5.0 个百分点）才有用，Hikari 已经在 ResNet 里插了牌种注意力 |
+| 放铳惩罚等奖励塑形、PBRS | LLM_Mahjong exp73/74/85/90/95：去掉惩罚后防守会退回 | 不做，奖励保持纯名次（GRP） |
+| 反事实 rollout 优势、推理时搜索 | LLM_Mahjong 在 CNN 上无显著提升（exp72、exp86、exp100） | 由路线图线程（Prism、PR #2）负责；建议只用在押引和立直这类决策上 |
+| 对手池偏重强模型 | TanyaoDojo：−0.23（不显著） | 保持 PFSP |
+| 数据按玩家水平筛选 | TanyaoDojo：只用最强 25% 玩家的牌谱 +0.55，但进入在线训练后增益消失 | Hikari 的 BC 数据来自老师集成，不适用 |
+
+### 其他项目的情况（供参考）
+
+* **Mortal-Policy**：Mortal v4 改成策略梯度，离线 AWR → 在线带重要性采样和 PPO 截断的策略梯度，作者称比价值方法更稳更强，权重未公开。和 Hikari 的 BC → ACH 是同一路线。
+* **LLM_Mahjong**：2M 参数 ConvFormer 纯自对弈 PPO，2.56 亿局后对自家 BC 模型 0.523 的牌山胜率，和 Mortal 同档；单 GPU 租用约 121 美元到 1.92 亿局。说明小模型加大量自对弈在单卡上可行。
+* **TanyaoDojo**：Mortal 结构的离线 Q 学习 + 锚定在线 RL，独立训练的最好模型对 Mortal v4 仍是 −0.64 点；在 Mortal v4 权重上微调（A²）是 +0.12 ± 0.10，即从强模型继续训练才是最可行的超越路径，这也是 Hikari 继承 zeus 等模型的原因。
+* **hydra v3 / Mahjax**：把规则引擎搬到 GPU（Mahjax 8 张 A100 每秒 100 万到 200 万步，hydra 在 RTX 5070 上每秒约 30 万个 RL 决策）。吞吐量远高于 libriichi，但规则需要和天凤逐项对齐，暂不迁移。
+* **kanachan**：雀魂大规模牌谱 + Transformer，牌作为 token，不用人工特征；没有公开权重和强度。
+* **RiichiEnv**：Rust 高速环境，兼容 Mortal 的 mjai 流程，可作为第二套规则引擎做交叉验证。
+* **Akochan、MajsoulAI、Archer**：基于期望值计算或未公开训练方法，没有可直接复用的训练代码。

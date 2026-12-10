@@ -69,6 +69,11 @@ logit_threshold = 6.0
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
 entropy_beta = 1e-4
+# End-of-training entropy anneal (hongdp/LLM_Mahjong: +0.68 pp, offence only).
+# When you decide to wrap up a run, set the start to the current iteration:
+# entropy_anneal_start = 600
+# entropy_anneal_iters = 50
+# entropy_target_final = 0.08
 anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
 anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
 value_weight = 0.5
@@ -118,4 +123,13 @@ Lance_v3 = 'D:/majhongai/models/Lance_v3.pth'
 [eval]
 every = 10
 opponent = 'mortal:D:/majhongai/models/zeus.pth'   # your strongest model
-seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result
+seeds = 1000                   # 4,000 duplicate hanchans on the same fixed walls every time
+# Sequential gate (duplicate.py): play 250 walls at a time, compare with the
+# current best on the same walls, stop as soon as the candidate trails by
+# 2 standard errors; best.pth moves only after the full panel with a lead of
+# promote_z standard errors (no more "luckiest of many evaluations").
+chunk_seeds = 250
+futility_z = 2.0
+promote_z = 1.0
+min_walls = 250
+pts = [90, 45, 0, -135]        # Tenhou Houou placement points: what stable dan measures
