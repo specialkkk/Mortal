@@ -147,6 +147,46 @@ def test_init_from_mortal_matches_q(tmp_path):
     assert out['hand_logits'].shape == (8, 3, 34, 5)
 
 
+def test_attention_insert_keeps_warm_start(tmp_path):
+    """Zero-initialised attention blocks inside the Mortal ResNet do not change
+    the warm-started policy, and they receive gradient through their gates."""
+    from hikari.model import init_from_mortal, mortal_net_config
+    f = str(tmp_path / 'm.pth')
+    _fake_mortal_ckpt(f, num_blocks=2)
+    plain = HikariNet(**mortal_net_config(f)).eval()
+    init_from_mortal(plain, f)
+    attn = HikariNet(**mortal_net_config(f), attn_after_blocks=[1, 2], attn_heads=2).eval()
+    init_from_mortal(attn, f)
+    obs, masks = random_batch()
+    with torch.no_grad():
+        assert torch.allclose(plain(obs, masks)['logits'][masks], attn(obs, masks)['logits'][masks], atol=1e-5)
+    out = attn(obs, masks)
+    out['logits'][masks].sum().backward()
+    assert attn.tile_attn['1'].gamma1.grad.abs().sum() > 0
+    new = {id(p) for p in attn.new_parameters()}
+    assert id(attn.tile_attn['1'].gamma1) in new and id(attn.policy_head.weight) not in new
+
+
+def test_optimizer_groups_and_ema():
+    from hikari.train import build_optimizer, set_lr, EMA, load_config
+    cfg = load_config(None)
+    cfg['optim'].update(lr=1e-4, new_param_lr_mult=10)
+    net = HikariNet(**TINY)
+    critic = OracleCritic(version=4, dim=32, depth=1, heads=2)
+    opt = build_optimizer(cfg, net, critic)
+    set_lr(opt, 1e-5)
+    lrs = sorted({round(g['lr'], 12) for g in opt.param_groups})
+    assert lrs == [1e-5, 1e-4]
+    ema = EMA(net, 0.5)
+    with torch.no_grad():
+        for p in net.parameters():
+            p.add_(1.0)
+    before = next(ema.net.parameters()).clone()
+    ema.update(net)
+    after = next(ema.net.parameters())
+    assert torch.allclose(after, before + 0.5)
+
+
 def _tiny_cfg(run_dir):
     from hikari.train import load_config
     cfg = load_config(None)
@@ -158,11 +198,15 @@ def _tiny_cfg(run_dir):
     return cfg
 
 
-def _fake_mortal_ckpt(file):
+def _fake_mortal_ckpt(file, num_blocks=1):
     from model import Brain, DQN
-    brain, dqn = Brain(version=4, conv_channels=16, num_blocks=1), DQN(version=4)
+    brain, dqn = Brain(version=4, conv_channels=16, num_blocks=num_blocks), DQN(version=4)
+    # non-trivial BN statistics so a broken warm start would show up
+    for m in brain.modules():
+        if isinstance(m, torch.nn.BatchNorm1d):
+            m.running_mean.uniform_(-0.1, 0.1); m.running_var.uniform_(0.5, 1.5)
     torch.save({'mortal': brain.state_dict(), 'current_dqn': dqn.state_dict(),
-                'config': {'control': {'version': 4}, 'resnet': {'conv_channels': 16, 'num_blocks': 1}}}, file)
+                'config': {'control': {'version': 4}, 'resnet': {'conv_channels': 16, 'num_blocks': num_blocks}}}, file)
 
 
 def _fake_grp_ckpt(file):
@@ -209,6 +253,9 @@ def test_end_to_end(tmp_path):
     run2 = tmp_path / 'run2'
     cfg2 = _tiny_cfg(run2)
     cfg2['init'] = {'mortal': mortal_ckpt, 'q_temperature': 0.1}
+    cfg2['model'].update(attn_after_blocks=[1], attn_heads=2)
+    cfg2['ema_decay'] = 0.9
+    cfg2['optim']['new_param_lr_mult'] = 10
     cfg2['teachers'] = {'files': [mortal_ckpt, mortal2], 'q_temperature': 0.1}
     cfg2['selfplay'].update(external_opponents={'m1': mortal_ckpt, 'm2': mortal2}, self_play_prob=0.5, kl_target=0.01)
     cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1}
@@ -216,8 +263,11 @@ def test_end_to_end(tmp_path):
     assert len(glob.glob(str(run2 / 'teacher' / '*.json.gz'))) == 4
     cfg2['bc'].update(globs=[str(run2 / 'teacher' / '*.json.gz')], trust_seed=True)
     assert run_bc(cfg2) == 3
+    assert os.path.exists(run2 / 'bc_ema.pth')
     assert run_selfplay(cfg2, iterations=1) == 1
     assert os.path.exists(run2 / 'best.pth')
+    best, _ = load_net(str(run2 / 'best.pth'))
+    assert '1' in best.tile_attn
     table = league_eval(cfg2, [f'mortal:{mortal_ckpt}', f'mortal:{mortal2}'], 1, str(run2 / 'le'))
     assert len(table) == 2
     net, _ = load_net(str(tmp_path / 'latest.pth'))

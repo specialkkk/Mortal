@@ -19,7 +19,9 @@
 
 device = 'cuda:0'
 run_dir = 'runs/hikari_4090'
-amp = true
+amp = true                     # bf16 autocast
+ema_decay = 0.999              # eval / snapshots / best.pth use EMA weights
+compile = false                # torch.compile; enable on Linux/WSL with triton for ~1.3x training speed
 
 [init]
 mortal = 'D:/majhongai/models/zeus.pth'     # replace with the round-robin winner
@@ -35,6 +37,9 @@ q_temperature = 0.1
 
 [model]
 backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
+attn_after_blocks = [8, 16, 24]  # zero-initialised tile attention blocks (+7.9M params), warm start unchanged
+attn_heads = 8
+attn_mlp_ratio = 2
 
 [critic]
 dim = 192
@@ -51,6 +56,7 @@ selfplay_lr = 5e-6
 weight_decay = 0.01
 max_grad_norm = 1.0
 warmup_steps = 500
+new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x faster than the inherited ResNet
 
 [loss]
 policy_loss = 'ach'

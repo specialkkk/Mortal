@@ -97,6 +97,54 @@ class TileTransformer(nn.Module):
         return x[:, self.n_global:], x[:, :self.n_global]
 
 
+class RMSNorm(nn.Module):
+    def __init__(self, dim, eps=1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps).to(x.dtype) * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim, hidden):
+        super().__init__()
+        self.w12 = nn.Linear(dim, hidden * 2, bias=False)
+        self.w3 = nn.Linear(hidden, dim, bias=False)
+
+    def forward(self, x):
+        a, b = self.w12(x).chunk(2, dim=-1)
+        return self.w3(F.silu(a) * b)
+
+
+class GatedTileAttention(nn.Module):
+    """Transformer block over the 34 tile positions of a ResNet feature map
+    ``(B, C, 34)``, inserted between Mortal's residual blocks.
+
+    Convolutions only mix neighbouring tiles (kernel 3); attention lets any
+    tile look at any other (e.g. suji, honours, dora relations) in one layer.
+    Pre-norm RMSNorm, SwiGLU feed-forward, a learned 34x34 relative bias per
+    head and LayerScale gates initialised to zero, so inserting the block into
+    a trained network leaves its outputs *exactly* unchanged and the warm start
+    is preserved; the gates open as training finds attention useful."""
+
+    def __init__(self, channels, heads=8, mlp_ratio=2, init_scale=0.0):
+        super().__init__()
+        self.norm1 = RMSNorm(channels)
+        self.attn = RelBiasAttention(channels, heads, NUM_TILES)
+        self.norm2 = RMSNorm(channels)
+        self.mlp = SwiGLU(channels, channels * mlp_ratio)
+        self.gamma1 = nn.Parameter(torch.full((channels,), init_scale))
+        self.gamma2 = nn.Parameter(torch.full((channels,), init_scale))
+
+    def forward(self, x):
+        t = x.transpose(1, 2)
+        t = t + self.gamma1 * self.attn(self.norm1(t))
+        t = t + self.gamma2 * self.mlp(self.norm2(t))
+        return t.transpose(1, 2)
+
+
 class HikariNet(nn.Module):
     """``backbone='transformer'``: the tile Transformer above.
     ``backbone='mortal'``: Mortal's ResNet ``Brain`` (so an existing Mortal
@@ -104,12 +152,14 @@ class HikariNet(nn.Module):
     with the same Hikari heads on its 1024-d feature."""
 
     def __init__(self, *, version=4, backbone='transformer', dim=256, depth=8, heads=8, dropout=0.0,
-                 conv_channels=192, num_blocks=40, freeze_bn=True):
+                 conv_channels=192, num_blocks=40, freeze_bn=True, attn_after_blocks=(), attn_heads=8,
+                 attn_mlp_ratio=2):
         super().__init__()
         self.version = version
         self.backbone = backbone
         self.config = dict(version=version, backbone=backbone, dim=dim, depth=depth, heads=heads, dropout=dropout,
-                           conv_channels=conv_channels, num_blocks=num_blocks, freeze_bn=freeze_bn)
+                           conv_channels=conv_channels, num_blocks=num_blocks, freeze_bn=freeze_bn,
+                           attn_after_blocks=list(attn_after_blocks), attn_heads=attn_heads, attn_mlp_ratio=attn_mlp_ratio)
         if backbone == 'transformer':
             in_channels = obs_shape(version)[0]
             # global token 0: policy/value, global token 1: belief
@@ -124,6 +174,11 @@ class HikariNet(nn.Module):
             from model import Brain
             self.encoder = Brain(version=version, conv_channels=conv_channels, num_blocks=num_blocks)
             self.encoder.freeze_bn(freeze_bn)
+            # encoder.encoder.net = [conv_in, block_1 .. block_n, norm, actv, conv, actv, flatten, linear]
+            assert all(1 <= k <= num_blocks for k in attn_after_blocks)
+            self.tile_attn = nn.ModuleDict({
+                str(k): GatedTileAttention(conv_channels, attn_heads, attn_mlp_ratio) for k in attn_after_blocks
+            })
             feat = 1024
             self.policy_head = nn.Linear(feat, ACTION_SPACE)
             self.value_head = nn.Sequential(nn.Linear(feat, 256), nn.GELU(), nn.Linear(256, 1 + 4))
@@ -144,7 +199,7 @@ class HikariNet(nn.Module):
             other = self.other_head(g_pol)                                      # (B, 9)
             logits = torch.cat((discard, aka, other), dim=-1)
         else:
-            phi = self.encoder(obs)
+            phi = self._mortal_features(obs)
             g_pol = g_bel = phi
             logits = self.policy_head(phi)
         if masks is not None:
@@ -164,6 +219,24 @@ class HikariNet(nn.Module):
         out['wait_logits'] = bel[..., HAND_CLASSES]                          # (B, 3, 34)
         out['tenpai_logits'] = self.tenpai_head(g_bel)                       # (B, 3)
         return out
+
+
+    def _mortal_features(self, obs):
+        if len(self.tile_attn) == 0:
+            return self.encoder(obs)
+        x = obs
+        for i, layer in enumerate(self.encoder.encoder.net):
+            x = layer(x)
+            if str(i) in self.tile_attn:
+                x = self.tile_attn[str(i)](x)
+        return self.encoder.actv(x)
+
+    def new_parameters(self):
+        """Parameters that do not come from a Mortal checkpoint (heads,
+        attention); they get a larger learning rate when fine-tuning."""
+        if self.backbone != 'mortal':
+            return []
+        return [p for n, p in self.named_parameters() if not n.startswith('encoder.') and not n.startswith('policy_head.')]
 
 
 def load_mortal(state_file, device='cpu'):

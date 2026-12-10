@@ -159,5 +159,26 @@ LuckyJ 不开放对战，NAGA 也不开放，所以只能分层评估：
 强度优先，所以第 4 步可以一直跑下去，随时 Ctrl+C，重新运行会接着训练。`metrics.jsonl` 里的 `gen_sec`
 是每轮生成 1,000 个半庄的耗时，可以据此估算一周能打多少局。显存不够时先把 `batch_size` 降到 256。
 
+### 在继承的 ResNet 里加入的新技术
+
+| 技术 | 做法 | 为什么不破坏起点 |
+| --- | --- | --- |
+| 牌种注意力 | 在第 8、16、24 个残差块后各插一个 Transformer 块，把 34 个牌种当 token。卷积每层只看相邻 3 张牌，注意力一层就能联系任意两张牌（筋、字牌、宝牌关系） | LayerScale 门控初始化为 0，插入后输出与原模型完全一致（zeus 上实测对数概率最大差 4e-5，决策一致率 100%），训练中门控逐渐打开 |
+| 现代 Transformer 组件 | RMSNorm 前置归一化、SwiGLU 前馈、每个头一张 34×34 可学习的牌间相对偏置、PyTorch SDPA（FlashAttention 内核） | 同上 |
+| 分层学习率 | 新加的头、注意力、critic 用 10 倍学习率，继承来的 ResNet 用小学习率 | 防止把已有的强度洗掉 |
+| 权重 EMA | 评估、快照和 `best.pth` 都用滑动平均权重 | RL 微调的权重噪声大，EMA 通常更稳更强 |
+| bf16 混合精度 + 可选 torch.compile | 训练和推理都用 bf16 | — |
+
+已经在架构里的其它技术：神谕 critic（Suphx oracle guiding / PerfectDou）、对手手牌与听牌信念头（对手建模）、
+GRP 名次奖励（Suphx / Mortal）、ACH（LuckyJ）、PFSP 联赛（AlphaStar）、对老师集成的 KL 锚定（piKL / R-NaD）、
+duplicate 牌山（同一牌山 4 个座位轮换，自对弈和评估都有，降低运气方差）。
+
+还没做、按单卡每 GPU 小时的预期收益排序的下一步：
+1. **推理时搜索**（预期收益最大，但开发量也最大）：只在立直、副露、押引等关键决策上，从信念头采样对手手牌和牌山，
+   对概率最高的 2–3 个动作各打几十次到局末，用 GRP 收益修正选择（Suphx 运行时策略适应、ReBeL / Student of Games 的简化版）。
+   需要给 libriichi 加局面克隆接口。
+2. **反事实 rollout 标签**（Epsilon-Prism）：关键决策上用同一牌山打分支，进一步降低方差。
+3. **教师-学生神谕蒸馏的策略版**（Suphx）：完全信息策略作老师，KL 逐渐衰减。
+
 Windows 下编译 libriichi：`cargo build -p libriichi --lib --release`，再把 `target/release/riichi.dll`
 复制成 `mortal/libriichi.pyd`。

@@ -66,15 +66,51 @@ def soft_ce(logits, teacher_logits, masks):
 
 
 def build_optimizer(cfg, *modules):
+    """AdamW with no decay on norms / biases / embeddings. Parameters that are
+    new relative to a Mortal warm start (heads, attention blocks, critic) get
+    ``optim.new_param_lr_mult`` times the learning rate."""
     o = cfg['optim']
-    decay, no_decay = [], []
+    mult = o.get('new_param_lr_mult', 1.0)
+    new_ids = set()
+    for m in modules:
+        if isinstance(m, HikariNet) and m.backbone == 'mortal':
+            new_ids |= {id(p) for p in m.new_parameters()}
+        elif not isinstance(m, HikariNet):
+            new_ids |= {id(p) for p in m.parameters()}
+    groups = {}
     for m in modules:
         for name, p in m.named_parameters():
-            (decay if p.ndim >= 2 and 'emb' not in name and 'tokens' not in name and 'rel_bias' not in name else no_decay).append(p)
-    return torch.optim.AdamW(
-        [{'params': decay, 'weight_decay': o.get('weight_decay', 0.01)}, {'params': no_decay, 'weight_decay': 0.0}],
-        lr=o['lr'], betas=tuple(o.get('betas', (0.9, 0.999))), eps=o.get('eps', 1e-8),
-    )
+            decay = p.ndim >= 2 and not any(k in name for k in ('emb', 'tokens', 'rel_bias', 'gamma'))
+            new = id(p) in new_ids
+            groups.setdefault((decay, new), []).append(p)
+    param_groups = [
+        {'params': ps, 'weight_decay': o.get('weight_decay', 0.01) if decay else 0.0,
+         'lr_mult': mult if new else 1.0, 'lr': o['lr'] * (mult if new else 1.0)}
+        for (decay, new), ps in sorted(groups.items())
+    ]
+    return torch.optim.AdamW(param_groups, lr=o['lr'], betas=tuple(o.get('betas', (0.9, 0.999))), eps=o.get('eps', 1e-8))
+
+
+def set_lr(opt, lr):
+    for g in opt.param_groups:
+        g['lr'] = lr * g.get('lr_mult', 1.0)
+
+
+class EMA:
+    """Exponential moving average of the weights; evaluation, snapshots and
+    best.pth use the averaged network, which is usually a little stronger and
+    much less noisy than the raw weights in RL fine-tuning."""
+
+    def __init__(self, net, decay):
+        self.decay = decay
+        self.net = copy.deepcopy(net).eval().requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, net):
+        for e, p in zip(self.net.parameters(), net.parameters()):
+            e.lerp_(p.detach(), 1 - self.decay)
+        for e, b in zip(self.net.buffers(), net.buffers()):
+            e.copy_(b)
 
 
 def lr_lambda(warmup, total, final_ratio=0.1):
@@ -211,6 +247,8 @@ def run_bc(cfg):
     log.info(f'net params: {parameter_count(net):,}, critic params: {parameter_count(critic):,}')
     opt = build_optimizer(cfg, net, critic)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda(cfg['optim'].get('warmup_steps', 0), c.get('max_steps', 0)))
+    ema = EMA(net, cfg['ema_decay']) if cfg.get('ema_decay') else None
+    train_net = torch.compile(net) if cfg.get('compile') else net
 
     files = sorted(f for g in c['globs'] for f in glob.glob(g, recursive=True))
     log.info(f'bc files: {len(files):,}')
@@ -224,7 +262,7 @@ def run_bc(cfg):
     for batch in loader:
         obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-            out = net(obs, masks)
+            out = train_net(obs, masks)
             if teacher is not None:
                 bc_ce = soft_ce(out['logits'].float(), teacher(obs, masks)['logits'].float(), masks)
             else:
@@ -235,6 +273,8 @@ def run_bc(cfg):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(critic.parameters()), cfg['optim'].get('max_grad_norm', 1.0))
         opt.step(); sched.step()
+        if ema is not None:
+            ema.update(net)
         with torch.no_grad():
             acc = (out['logits'].argmax(-1) == actions).float().mean()
         meter.add({'bc_ce': bc_ce, 'acc': acc, **stats})
@@ -244,10 +284,14 @@ def run_bc(cfg):
             log.info(f'bc step {steps}: ' + ' '.join(f'{k}={v:.4f}' for k, v in m.items()))
             write_metrics(run_dir, {'stage': 'bc', 'step': steps, **m})
         if steps % c.get('save_every', 1000) == 0:
-            save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps)
+            save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps,
+                      ema=ema.net.state_dict() if ema else None)
         if max_steps and steps >= max_steps:
             break
-    save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps)
+    save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps,
+              ema=ema.net.state_dict() if ema else None)
+    if ema is not None:  # the averaged weights are the deliverable
+        save_ckpt(path.join(run_dir, 'bc_ema.pth'), ema.net, critic)
     log.info(f'bc finished after {steps} steps')
     return steps
 
@@ -342,7 +386,7 @@ def run_selfplay(cfg, iterations=None):
     opt = build_optimizer(cfg, net, critic)
     latest = path.join(run_dir, 'latest.pth')
     bc_file = path.join(run_dir, 'bc.pth')
-    it, seed_cursor, lr = 0, 0, None
+    it, seed_cursor, lr, ema_state = 0, 0, None, None
     seed_key = secrets.randbits(63)
     best_file = path.join(run_dir, 'best.json')
     best = json.load(open(best_file)) if path.exists(best_file) else {'avg_rank': math.inf}
@@ -353,17 +397,22 @@ def run_selfplay(cfg, iterations=None):
             opt.load_state_dict(state['optimizer'])
         it, seed_cursor, seed_key = state['iteration'], state['seed_cursor'], state['seed_key']
         lr = state.get('lr')
+        ema_state = state.get('ema')
         log.info(f'resumed from iteration {it}')
     elif path.exists(bc_file):
         state = torch.load(bc_file, weights_only=True, map_location=device)
-        net.load_state_dict(state['net']); critic.load_state_dict(state['critic'])
-        log.info('initialised from bc.pth')
+        net.load_state_dict(state.get('ema') or state['net']); critic.load_state_dict(state['critic'])
+        log.info('initialised from bc.pth' + (' (EMA weights)' if state.get('ema') else ''))
     else:
         log.warning('no bc.pth found, starting self-play from scratch')
     if not path.exists(latest) or lr is None:
         lr = cfg['optim']['selfplay_lr']
-    for g in opt.param_groups:
-        g['lr'] = lr
+    set_lr(opt, lr)
+    ema = EMA(net, cfg['ema_decay']) if cfg.get('ema_decay') else None
+    if ema is not None and ema_state is not None:
+        ema.net.load_state_dict(ema_state)
+    play_net = lambda: ema.net if ema is not None else net
+    train_net = torch.compile(net) if cfg.get('compile') else net
 
     anchor = None
     if lw.get('anchor_kl_weight', 0) > 0 and cfg.get('teachers', {}).get('files'):
@@ -421,7 +470,7 @@ def run_selfplay(cfg, iterations=None):
                 adv = adv / adv.std().clamp_min(1e-6)
 
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-                out = net(obs, masks)
+                out = train_net(obs, masks)
                 logits = out['logits'].float()
                 pl, pstats = policy_loss_fn(
                     logits / temperature, old_logp_a, masks, actions, adv,
@@ -440,6 +489,8 @@ def run_selfplay(cfg, iterations=None):
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(critic.parameters()), cfg['optim'].get('max_grad_norm', 1.0))
             opt.step()
+            if ema is not None:
+                ema.update(net)
             meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats})
         it += 1
         metrics = meter.mean()
@@ -458,24 +509,24 @@ def run_selfplay(cfg, iterations=None):
             elif kl < kl_target / 2:
                 lr *= 1.5
             lr = min(max(lr, c.get('min_lr', 1e-7)), c.get('max_lr', 1e-4))
-            for g in opt.param_groups:
-                g['lr'] = lr
+            set_lr(opt, lr)
         record['lr'] = lr
-        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr)
+        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr,
+                  ema=ema.net.state_dict() if ema else None)
         if it % c.get('snapshot_every', 10) == 0:
             snap = path.join(run_dir, 'snapshots', f'{it:06d}.pth')
-            save_ckpt(snap, net, None)
+            save_ckpt(snap, play_net(), None)
             league.add_snapshot(f'snap{it:06d}', snap)
         league.save()
         ev = cfg.get('eval', {})
         if ev.get('every') and it % ev['every'] == 0 and ev.get('opponent'):
             kind, p = ev['opponent'].split(':', 1)
-            s = evaluate(net, kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
+            s = evaluate(play_net(), kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
             record['eval'] = s
             log.info(f'eval iter {it}: {format_summary(s)}')
             if s['avg_rank'] < best['avg_rank']:
                 best = {'avg_rank': s['avg_rank'], 'iteration': it, 'eval': s}
-                shutil.copy(latest, path.join(run_dir, 'best.pth'))
+                save_ckpt(path.join(run_dir, 'best.pth'), play_net(), critic, iteration=it)
                 with open(best_file, 'w') as f:
                     json.dump(best, f, indent=2)
                 log.info(f'new best at iteration {it}: avg rank {s["avg_rank"]:.4f}')
