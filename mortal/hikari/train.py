@@ -30,6 +30,8 @@ from .losses import POLICY_LOSSES, belief_loss, entropy, kl_to_anchor
 from .model import (HikariNet, OracleCritic, MortalEnsemble, belief_targets, init_from_mortal,
                     mortal_net_config, parameter_count)
 from .stats import format_summary, summarize
+from .duplicate import (TENHOU_PTS, EvalLogs, Gate, diag_rates, format_eval, group_summary, read_eval_logs,
+                        sequential_eval)
 
 log = logging.getLogger('hikari')
 
@@ -57,6 +59,22 @@ def build_teacher(cfg, device):
     ens = MortalEnsemble(t['files'], t.get('q_temperature', 0.1), device)
     log.info(f'teacher ensemble of {len(t["files"])} Mortal checkpoints')
     return ens.to(device)
+
+
+ACTOR_TRAIN_KEYS = ('enabled', 'lr', 'warmup_iters', 'rho_bar', 'distill_weight')
+
+
+def build_actor(cfg, net, device):
+    """Optional small self-play network ([actor] section); (None, None) if off."""
+    acfg = cfg.get('actor') or {}
+    if not acfg.get('enabled', bool(acfg)):
+        return None, None
+    model = {k: v for k, v in acfg.items() if k not in ACTOR_TRAIN_KEYS}
+    model.setdefault('version', net.version)
+    actor = HikariNet(**model).to(device)
+    opt = torch.optim.AdamW(actor.parameters(), lr=acfg.get('lr', 3e-4), weight_decay=0.01)
+    log.info(f'small actor: {parameter_count(actor):,} params (learner {parameter_count(net):,})')
+    return actor, opt
 
 
 def soft_ce(logits, teacher_logits, masks):
@@ -223,6 +241,8 @@ def make_loader(cfg_section, files, cfg, reward_fn, player_names, trust_seed):
         trust_seed=trust_seed,
         file_batch_size=cfg_section.get('file_batch_size', 10),
         num_epochs=cfg_section.get('epochs', 1),
+        skip_forced=cfg_section.get('skip_forced', False),
+        keep_prob=cfg_section.get('train_fraction', 1.0),
     )
     return DataLoader(ds, batch_size=cfg_section['batch_size'], num_workers=cfg_section.get('num_workers', 0),
                       pin_memory=torch.cuda.is_available(), drop_last=True)
@@ -255,6 +275,7 @@ def run_bc(cfg):
     loader = make_loader(c, files, cfg, make_reward_fn(cfg), c.get('player_names') or None, trust_seed=c.get('trust_seed', False))
     amp = device.type == 'cuda' and cfg.get('amp', True)
     teacher = build_teacher(cfg, device) if c.get('soft_targets', True) else None
+    actor, actor_opt = build_actor(cfg, net, device)
 
     steps, meter = 0, Meter()
     max_steps = c.get('max_steps', 0)
@@ -263,8 +284,9 @@ def run_bc(cfg):
         obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
             out = train_net(obs, masks)
-            if teacher is not None:
-                bc_ce = soft_ce(out['logits'].float(), teacher(obs, masks)['logits'].float(), masks)
+            t_logits = teacher(obs, masks)['logits'].float() if teacher is not None else None
+            if t_logits is not None:
+                bc_ce = soft_ce(out['logits'].float(), t_logits, masks)
             else:
                 bc_ce = torch.nn.functional.cross_entropy(out['logits'].float(), actions)
             aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
@@ -275,6 +297,16 @@ def run_bc(cfg):
         opt.step(); sched.step()
         if ema is not None:
             ema.update(net)
+        if actor is not None:
+            # the small self-play actor learns the same targets (teacher, else
+            # the student) so self-play can start on it right away
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                target = t_logits if t_logits is not None else out['logits'].detach().float()
+                a_ce = soft_ce(actor(obs, masks, with_aux=False)['logits'].float(), target, masks)
+            actor_opt.zero_grad(set_to_none=True)
+            a_ce.backward()
+            actor_opt.step()
+            stats['actor_ce'] = a_ce.detach()
         with torch.no_grad():
             acc = (out['logits'].argmax(-1) == actions).float().mean()
         meter.add({'bc_ce': bc_ce, 'acc': acc, **stats})
@@ -285,11 +317,13 @@ def run_bc(cfg):
             write_metrics(run_dir, {'stage': 'bc', 'step': steps, **m})
         if steps % c.get('save_every', 1000) == 0:
             save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps,
-                      ema=ema.net.state_dict() if ema else None)
+                      ema=ema.net.state_dict() if ema else None,
+                      actor=actor.state_dict() if actor is not None else None)
         if max_steps and steps >= max_steps:
             break
     save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps,
-              ema=ema.net.state_dict() if ema else None)
+              ema=ema.net.state_dict() if ema else None,
+              actor=actor.state_dict() if actor is not None else None)
     if ema is not None:  # the averaged weights are the deliverable
         save_ckpt(path.join(run_dir, 'bc_ema.pth'), ema.net, critic)
     log.info(f'bc finished after {steps} steps')
@@ -299,20 +333,69 @@ def run_bc(cfg):
 # --------------------------------------------------------------------------
 # stage 2: ACH self-play league
 
-def selfplay_games(engine_trainee, engine_opp, log_dir, seed_start, seed_count):
+def selfplay_games(make_engines, log_dir, seed_start, seed_count, threads=1):
+    """Run ``seed_count`` duplicate sets (x4 hanchans). With ``threads > 1``
+    the seeds are split over several arenas running concurrently in threads:
+    libriichi releases the GIL while it simulates and encodes features, so one
+    arena encodes on the CPU while another runs the network on the GPU."""
+    from concurrent.futures import ThreadPoolExecutor
     from libriichi.arena import OneVsThree
     if path.isdir(log_dir):
         shutil.rmtree(log_dir)
-    env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
-    rankings = env.py_vs_py(challenger=engine_trainee, champion=engine_opp, seed_start=seed_start, seed_count=seed_count)
-    files = sorted(glob.glob(path.join(log_dir, '*.json.gz')))
+    threads = max(1, min(threads, seed_count))
+    chunks = [seed_count // threads + (i < seed_count % threads) for i in range(threads)]
+
+    def run(i):
+        start = seed_start[0] + sum(chunks[:i])
+        a, b = make_engines(i)
+        env = OneVsThree(disable_progress_bar=True, log_dir=path.join(log_dir, str(i)))
+        return env.py_vs_py(challenger=a, champion=b, seed_start=(start, seed_start[1]), seed_count=chunks[i])
+
+    if threads == 1:
+        results = [run(0)]
+    else:
+        with ThreadPoolExecutor(threads) as ex:
+            results = list(ex.map(run, range(threads)))
+    rankings = [sum(r[k] for r in results) for k in range(4)]
+    files = sorted(glob.glob(path.join(log_dir, '*', '*.json.gz')))
     return rankings, files
 
 
-def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
+def configure_sp_cache(capacity):
+    """Reuse the v4 single-player EV tables computed while playing when the
+    same decisions are re-encoded for training (libriichi.sp_cache)."""
+    try:
+        from libriichi import sp_cache
+    except ImportError:
+        log.warning('libriichi built without sp_cache, rebuild it for faster self-play')
+        return None
+    sp_cache.configure(capacity)
+    return sp_cache
+
+
+# Two disjoint sets of evaluation walls, both never used for training:
+# * PANEL_KEY: the fixed promotion panel. Every in-training evaluation plays
+#   the same walls so candidate and current best are compared pairwise.
+# * HELDOUT_KEY: final acceptance (eval / gauntlet / compare). best.pth was
+#   *selected* on the panel, so re-testing it there would inherit the
+#   selection bias (winner's curse); acceptance uses walls it never saw.
+# * CONFIRM_START: the target confirmation (eval.target / confirm_seeds) uses
+#   panel-key walls from 200000 on, disjoint from both of the above.
+PANEL_KEY = 0x4B1C
+HELDOUT_KEY = 0x6A0E
+CONFIRM_START = 200000
+
+
+def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=PANEL_KEY, seed_start=100000, pts=None,
+             with_logs=True):
     """1 trainee vs 3 opponents, duplicate seating (each wall played 4 times,
     trainee in every seat), greedy play on both sides. ``net`` may also be a
-    ``kind:path`` spec string."""
+    ``kind:path`` spec string.
+
+    Besides the rank summary the result carries duplicate-aware statistics
+    read back from the logs (``duplicate.py``): placement points per hanchan
+    with a CI over walls, per-wall scores in ``groups`` (for paired
+    comparisons on the same walls) and win / deal-in / riichi / call rates."""
     from libriichi.arena import OneVsThree
     if isinstance(net, str):
         kind, p = net.split(':', 1)
@@ -323,8 +406,148 @@ def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
     if path.isdir(log_dir):
         shutil.rmtree(log_dir)
     env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
-    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(100000, seed_key), seed_count=seeds)
-    return summarize(rankings)
+    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(seed_start, seed_key), seed_count=seeds)
+    out = summarize(rankings)
+    if with_logs:
+        logs = read_eval_logs(glob.glob(path.join(log_dir, '*.json.gz')), 'hikari', pts or TENHOU_PTS)
+        out.update(group_summary(logs.groups))
+        out['diag'] = diag_rates(logs.diag)
+        out['groups'] = logs.groups
+        out['rank_counts'] = logs.rank_counts
+        out['diag_counts'] = logs.diag
+    return out
+
+
+def gated_eval(net, opp_spec, ev, device, log_dir, reference_groups=None, seed_key=PANEL_KEY):
+    """Evaluate in chunks of walls on the fixed evaluation panel and stop
+    early once the candidate is clearly worse than the reference (current
+    best) on the same walls. See ``duplicate.Gate``."""
+    kind, p = opp_spec.split(':', 1)
+    total = ev.get('seeds', 250)
+    chunk = ev.get('chunk_seeds', total) if ev.get('gate', True) else total
+    pts = ev.get('pts') or TENHOU_PTS
+    gate = Gate(futility_z=ev.get('futility_z', 2.0), promote_z=ev.get('promote_z', 1.0),
+                min_walls=ev.get('min_walls', 200), early_promote_z=ev.get('early_promote_z', 0.0))
+
+    def play_chunk(start, count):
+        s = evaluate(net, kind, p, count, device, path.join(log_dir, f'{start:06d}'),
+                     seed_key=seed_key, seed_start=100000 + start, pts=pts)
+        return EvalLogs(s['groups'], s['rank_counts'], s['diag_counts'])
+
+    logs, decision, cmp = sequential_eval(play_chunk, total, chunk, reference_groups or None, gate)
+    s = summarize(logs.rank_counts)
+    s.update(group_summary(logs.groups))
+    s['diag'] = diag_rates(logs.diag)
+    s['groups'] = logs.groups
+    s['rank_counts'] = logs.rank_counts
+    s['diag_counts'] = logs.diag
+    s['decision'] = decision
+    s['stopped_early'] = len(logs.groups) < total
+    if cmp is not None:
+        s['vs_best'] = cmp
+    return s
+
+
+def promotion_eval(net, ev, device, log_dir, best_groups):
+    """The single promotion rule shared by ``selfplay`` and ``prism loop``.
+
+    1. Sequential paired gate (PR #4, ``duplicate.Gate``): the candidate plays
+       the fixed panel vs ``ev['opponent']`` chunk by chunk and is compared
+       wall by wall with the current best; it is dropped as soon as it trails
+       by ``futility_z`` SE and needs a lead of ``promote_z`` SE in placement
+       points after the full panel.
+    2. Anti-overfitting veto (PR #1): only if step 1 says promote, play every
+       ``ev['extra_opponents']`` model; a candidate that is significantly
+       weaker than any of them is not promoted, however good it is vs zeus.
+
+    Returns (summary, promote, extras)."""
+    s = gated_eval(net, ev['opponent'], ev, device, path.join(log_dir, 'eval_games'), reference_groups=best_groups)
+    s['verdict'] = verdict(s, ev.get('target'))
+    extras = {}
+    promote = s['decision'] == 'promote'
+    if promote:
+        for name, spec in (ev.get('extra_opponents') or {}).items():
+            k2, p2 = spec.split(':', 1)
+            s2 = evaluate(net, k2, p2, ev.get('extra_seeds', 250), device, path.join(log_dir, f'eval_games_{name}'),
+                          pts=ev.get('pts'))
+            s2['verdict'] = verdict(s2)
+            extras[name] = public(s2)
+            log.info(f'veto check vs {name}: {format_summary(s2)} -> {s2["verdict"]}')
+            if s2['verdict'] == 'WEAKER (significant)':
+                promote = False
+                s['decision'] = f'vetoed ({name})'
+    return s, promote, extras
+
+
+def reference_groups_for(best_ckpt, ev, device, log_dir):
+    """Per-wall panel results of the current best checkpoint, for runs whose
+    best.pth predates the paired gate (no best_groups.json): play the panel
+    once with it instead of comparing against a single noisy number."""
+    if not path.exists(best_ckpt):
+        return None
+    log.info(f'no per-wall data for {best_ckpt}; playing the panel once to use it as the reference')
+    s = gated_eval(load_net(best_ckpt, device)[0], ev['opponent'], dict(ev, gate=False), device,
+                   path.join(log_dir, 'eval_games_best'))
+    return s['groups']
+
+
+def public(summary):
+    """Summary without the bulky per-wall data, for logs and metrics."""
+    return {k: v for k, v in summary.items() if k not in ('groups', 'diag_counts')}
+
+
+def verdict(s, target=None):
+    """Success criterion vs the reference (zeus): 1 trainee vs 3 copies of
+    the reference, so an equal player averages exactly 2.5. With ``target``
+    (e.g. 2.48) a significant win whose mean also reaches the target is
+    reported as TARGET MET."""
+    lo, hi = s['avg_rank_ci95']
+    if hi < 2.5:
+        if target is not None and s['avg_rank'] <= target:
+            return 'TARGET MET (significant, <= %.3f)' % target
+        return 'STRONGER (significant)'
+    if lo > 2.5:
+        return 'WEAKER (significant)'
+    return 'stronger (not yet significant)' if s['avg_rank'] < 2.5 else 'weaker (not yet significant)'
+
+
+def confirm_target(net, ev, device, log_dir, screen):
+    """The goal check (eval.target, e.g. avg rank <= 2.48 vs 3x zeus).
+
+    The promotion panel only screens: when a full (not stopped early)
+    screening eval reaches the target, the candidate is re-played on
+    ``confirm_seeds`` fresh walls (CONFIRM_START, never used for screening,
+    promotion or acceptance). Only that independent result can say TARGET
+    MET, so the selection on the panel cannot inflate it."""
+    target = ev.get('target')
+    if target is None or not ev.get('confirm_seeds') or screen.get('stopped_early') or screen['avg_rank'] > target:
+        return None
+    kind, p = ev['opponent'].split(':', 1)
+    c = evaluate(net, kind, p, ev['confirm_seeds'], device, path.join(log_dir, 'eval_games_confirm'),
+                 seed_key=PANEL_KEY, seed_start=CONFIRM_START, pts=ev.get('pts'))
+    c['verdict'] = verdict(c, target)
+    return c
+
+
+def gauntlet(cfg, ckpt, opponents, seeds, log_dir, target=None):
+    """Final acceptance: the candidate against each opponent separately on
+    held-out walls (eval seed key, never used for training). Passing means
+    significantly stronger than the first (reference) opponent and not
+    significantly weaker than any other."""
+    device = torch.device(cfg['device'])
+    net = ckpt if ckpt.startswith('mortal:') else load_net(ckpt, device)[0]
+    results = {}
+    for spec in opponents:
+        kind, p = spec.split(':', 1)
+        s = evaluate(net, kind, p, seeds, device, path.join(log_dir, path.basename(p)), seed_key=HELDOUT_KEY)
+        s['verdict'] = verdict(s, target if spec == opponents[0] else None)
+        results[spec] = public(s)
+        print(f'{path.basename(p):<20} {format_summary(s)} {format_eval(s)} -> {s["verdict"]}')
+    ref = results[opponents[0]]['verdict']
+    passed = ref.startswith(('STRONGER (significant)', 'TARGET MET')) and all(
+        r['verdict'] != 'WEAKER (significant)' for r in results.values())
+    print('GAUNTLET', 'PASSED' if passed else 'NOT PASSED')
+    return passed, results
 
 
 def league_eval(cfg, specs, seeds, log_dir):
@@ -350,6 +573,26 @@ def league_eval(cfg, specs, seeds, log_dir):
     return table
 
 
+def compare(cfg, a, b, opponent, seeds, chunk, log_dir):
+    """Is ``a`` stronger than ``b``? Both play 1v3 against ``opponent`` on the
+    same walls; ``b`` plays the full panel, ``a`` stops as soon as the paired
+    difference is clear (either way) after 200 walls."""
+    device = torch.device(cfg['device'])
+    load = lambda spec: spec if spec.startswith(('mortal:', 'hikari:')) else load_net(spec, device)[0]
+    ev = {'seeds': seeds, 'chunk_seeds': chunk, 'gate': True, 'futility_z': 2.0, 'promote_z': 2.0,
+          'early_promote_z': 2.5, 'min_walls': min(200, seeds)}
+    sb = gated_eval(load(b), opponent, dict(ev, gate=False), device, path.join(log_dir, 'b'), seed_key=HELDOUT_KEY)
+    sa = gated_eval(load(a), opponent, ev, device, path.join(log_dir, 'a'), reference_groups=sb['groups'],
+                    seed_key=HELDOUT_KEY)
+    print('B:', format_summary(sb), format_eval(sb))
+    print('A:', format_summary(sa), format_eval(sa))
+    c = sa['vs_best']
+    verdict = 'A stronger' if c['z'] >= 2 else 'B stronger' if c['z'] <= -2 else 'no clear difference'
+    print(f"A - B = {c['diff']:+.2f} pt/hanchan ± {1.96 * c['se']:.2f} (95%) over {c['walls']} shared walls, "
+          f"z={c['z']:+.2f}: {verdict}")
+    return sa, sb
+
+
 def gen_teacher_games(cfg, teacher, seeds, out_dir, seed_key=0x7EAC):
     """Fast path: let an existing strong model (e.g. a Mortal checkpoint) play
     all four seats and dump the logs. ``bc`` on these logs (with
@@ -372,6 +615,22 @@ def gen_teacher_games(cfg, teacher, seeds, out_dir, seed_key=0x7EAC):
     return rankings
 
 
+def entropy_target_at(lw, it):
+    """Entropy target for iteration ``it`` (None: fixed entropy weight).
+    With ``entropy_anneal_start`` set, the target moves linearly from
+    ``entropy_target`` to ``entropy_target_final`` over
+    ``entropy_anneal_iters`` iterations."""
+    target = lw.get('entropy_target')
+    if not target:
+        return None
+    start = lw.get('entropy_anneal_start')
+    if start is None or it < start:
+        return target
+    final = lw.get('entropy_target_final', target / 4)
+    frac = min(1.0, (it - start) / max(lw.get('entropy_anneal_iters', 50), 1))
+    return target + frac * (final - target)
+
+
 def run_selfplay(cfg, iterations=None):
     c = cfg['selfplay']
     lw = cfg['loss']
@@ -384,6 +643,11 @@ def run_selfplay(cfg, iterations=None):
 
     net, critic = build_models(cfg, device)
     opt = build_optimizer(cfg, net, critic)
+    # Optional small actor: a cheap network plays the self-play games, the big
+    # learner is trained on them (off-policy, V-trace-style correction) and is
+    # distilled into the actor after every batch.
+    acfg = cfg.get('actor') or {}
+    actor, actor_opt = build_actor(cfg, net, device)
     latest = path.join(run_dir, 'latest.pth')
     bc_file = path.join(run_dir, 'bc.pth')
     it, seed_cursor, lr, ema_state = 0, 0, None, None
@@ -391,6 +655,8 @@ def run_selfplay(cfg, iterations=None):
     seed_key = secrets.randbits(63)
     best_file = path.join(run_dir, 'best.json')
     best = json.load(open(best_file)) if path.exists(best_file) else {'avg_rank': math.inf}
+    best_groups_file = path.join(run_dir, 'best_groups.json')
+    best_groups = json.load(open(best_groups_file)) if path.exists(best_groups_file) else None
     if path.exists(latest):
         state = torch.load(latest, weights_only=True, map_location=device)
         net.load_state_dict(state['net']); critic.load_state_dict(state['critic'])
@@ -400,10 +666,17 @@ def run_selfplay(cfg, iterations=None):
         lr = state.get('lr')
         ema_state = state.get('ema')
         ent_w = state.get('ent_w', ent_w)
+        if actor is not None and state.get('actor'):
+            actor.load_state_dict(state['actor'])
+            if state.get('actor_opt'):
+                actor_opt.load_state_dict(state['actor_opt'])
         log.info(f'resumed from iteration {it}')
     elif path.exists(bc_file):
         state = torch.load(bc_file, weights_only=True, map_location=device)
         net.load_state_dict(state.get('ema') or state['net']); critic.load_state_dict(state['critic'])
+        if actor is not None and state.get('actor'):
+            actor.load_state_dict(state['actor'])
+            log.info('actor initialised from bc.pth')
         log.info('initialised from bc.pth' + (' (EMA weights)' if state.get('ema') else ''))
     else:
         log.warning('no bc.pth found, starting self-play from scratch')
@@ -434,30 +707,84 @@ def run_selfplay(cfg, iterations=None):
     iterations = iterations or c.get('iterations', 0)
     end_it = it + iterations if iterations else math.inf
 
+    sp_cache = configure_sp_cache(c.get('sp_cache_entries', 1_000_000)) if c.get('sp_cache', True) else None
+    if device.type == 'cuda':
+        torch.backends.cudnn.benchmark = True   # fastest conv kernels for the ResNet actor/learner
+    pipeline = c.get('pipeline', True)
+    eng_kw = dict(temperature=temperature, enable_amp=amp,
+                  compile=c.get('compile_inference', False), batch_buckets=c.get('batch_buckets', False))
+    # Multi-GPU: arenas are spread round-robin over actor devices; learning
+    # stays on cfg['device']. 'auto' = every visible GPU.
+    actor_devices = c.get('actor_devices', 'auto')
+    if actor_devices == 'auto':
+        n_gpu = torch.cuda.device_count() if device.type == 'cuda' else 0
+        actor_devices = [f'cuda:{i}' for i in range(n_gpu)] or [str(device)]
+    actor_devices = [torch.device(d) for d in actor_devices]
+    from concurrent.futures import ThreadPoolExecutor
+    gen_pool = ThreadPoolExecutor(1)
+
+    def submit_generation(gen_idx):
+        """Snapshot the current weights and play one iteration's games in a
+        background thread (so it overlaps with learning when pipelined)."""
+        nonlocal seed_cursor
+        use_actor = actor is not None and gen_idx >= acfg.get('warmup_iters', 2)
+        behaviour = copy.deepcopy(actor if use_actor else net).eval().requires_grad_(False)
+        opp_name = league.pick()
+        if opp_name is not None:
+            m = league.members[opp_name]
+
+        actor_nets = {}
+        for d in actor_devices:
+            actor_nets[str(d)] = behaviour if d == device else copy.deepcopy(behaviour).to(d)
+
+        def make_engines(i):
+            d = actor_devices[i % len(actor_devices)]
+            trainee = HikariEngine(actor_nets[str(d)], name='trainee', device=d, **eng_kw)
+            if opp_name is None:
+                return trainee, HikariEngine(actor_nets[str(d)], name='trainee', device=d, **eng_kw)
+            return trainee, opponent_engine(m['kind'], m['path'], d, 'opponent', temperature=temperature, greedy=False)
+
+        seeds = c['seeds_per_iter']
+        start = (seed_cursor, seed_key)
+        seed_cursor += seeds
+        game_dir = path.join(run_dir, f'games{gen_idx % 2}')
+
+        def job():
+            t = time.time()
+            rankings, files = selfplay_games(make_engines, game_dir, start, seeds, gen_threads)
+            return rankings, files, opp_name, behaviour, time.time() - t, use_actor
+
+        return gen_pool.submit(job)
+
+    gen_threads = c.get('gen_threads', 'auto')
+    if gen_threads == 'auto':
+        # One arena per actor GPU: Rust (rayon) already spreads simulation and
+        # feature encoding over every CPU core, and on an RTX 4090 laptop more
+        # arenas per GPU measured slower (1: 4,862/h, 4: 4,541/h, 5: ~4,200/h)
+        # because they only compete for the same GPU.
+        gen_threads = len(actor_devices)
+    log.info(f'cpu cores: {os.cpu_count()}, rayon threads: {os.environ.get("RAYON_NUM_THREADS", "all")}, '
+             f'arenas in parallel: {gen_threads}, actor devices: {[str(d) for d in actor_devices]}, pipeline: {pipeline}, sp cache: {sp_cache is not None}')
+    pending = submit_generation(it)
     while it < end_it:
         t0 = time.time()
-        behaviour = copy.deepcopy(net).eval().requires_grad_(False)
-
-        # ---- 1. generate games
-        opp_name = league.pick()
-        trainee = HikariEngine(behaviour, name='trainee', device=device, temperature=temperature, enable_amp=amp)
-        if opp_name is None:
-            opp_engine = HikariEngine(behaviour, name='trainee', device=device, temperature=temperature, enable_amp=amp)
-        else:
-            m = league.members[opp_name]
-            opp_engine = opponent_engine(m['kind'], m['path'], device, 'opponent', temperature=temperature, greedy=False)
-        game_dir = path.join(run_dir, 'games')
-        seeds = c['seeds_per_iter']
-        rankings, files = selfplay_games(trainee, opp_engine, game_dir, (seed_cursor, seed_key), seeds)
-        seed_cursor += seeds
+        # ---- 1. games for this iteration (already running in the background)
+        rankings, files, opp_name, behaviour, t_gen, by_actor = pending.result()
+        t_wait = time.time() - t0
         if opp_name is not None:
             s = summarize(rankings)
             league.record(opp_name, s['avg_rank'], s['games'])
-        t_gen = time.time() - t0
+        if pipeline and it + 1 < end_it:
+            # next iteration's games are played by the current (pre-update)
+            # weights; ACH's ratio uses exactly that behaviour policy
+            pending = submit_generation(it + 1)
 
         # ---- 2. learn from the trainee seats
-        loader = make_loader(c, files, cfg, reward_fn, ['trainee'], trust_seed=True)
+        loader = make_loader(dict(c, num_workers=0) if sp_cache is not None else c,
+                             files, cfg, reward_fn, ['trainee'], trust_seed=True)
         net.train(); critic.train()
+        if actor is not None:
+            actor.train()
         meter = Meter()
         anchor_w = lw.get('anchor_kl_weight', 0) * (lw.get('anchor_kl_decay', 1.0) ** it)
         for batch in loader:
@@ -474,8 +801,22 @@ def run_selfplay(cfg, iterations=None):
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                 out = train_net(obs, masks)
                 logits = out['logits'].float()
+                ref_logp_a, extra = old_logp_a, {}
+                if actor is not None:
+                    # The behaviour policy (actor or a learner snapshot during
+                    # warm-up) differs from the learner. Use the current
+                    # learner (detached) as the reference policy and scale the
+                    # advantage by the truncated ratio rho = min(rho_bar,
+                    # pi_learner(a) / pi_behaviour(a)): untruncated, the ACH
+                    # estimate y(a) * A * rho / pi_learner(a) equals the exact
+                    # importance-weighted y(a) * A / pi_behaviour(a).
+                    ref_logp_a = (logits.detach() / temperature).log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+                    rho = (ref_logp_a - old_logp_a).exp()
+                    rho_bar = acfg.get('rho_bar', 1.0)
+                    adv = adv * rho.clamp(max=rho_bar)
+                    extra = {'rho': rho.mean(), 'rho_truncated': (rho > rho_bar).float().mean()}
                 pl, pstats = policy_loss_fn(
-                    logits / temperature, old_logp_a, masks, actions, adv,
+                    logits / temperature, ref_logp_a, masks, actions, adv,
                     ratio_clip=lw.get('ratio_clip', 0.5), logit_threshold=lw.get('logit_threshold', 6.0),
                 )
                 ent = entropy(logits, masks)
@@ -493,18 +834,41 @@ def run_selfplay(cfg, iterations=None):
             opt.step()
             if ema is not None:
                 ema.update(net)
-            meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats})
+            if actor is not None:
+                # distil the learner into the actor on the same batch
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                    a_logits = actor(obs, masks, with_aux=False)['logits'].float()
+                    a_kl = kl_to_anchor(logits.detach(), a_logits, masks)  # KL(learner || actor)
+                actor_opt.zero_grad(set_to_none=True)
+                (acfg.get('distill_weight', 1.0) * a_kl).backward()
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), 1.0)
+                actor_opt.step()
+                with torch.no_grad():
+                    extra['actor_kl'] = a_kl
+                    extra['actor_agree'] = (a_logits.argmax(-1) == logits.argmax(-1)).float().mean()
+            meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats, **extra})
         it += 1
+        if not pipeline and it < end_it:
+            pending = submit_generation(it)
         metrics = meter.mean()
         record = {'stage': 'selfplay', 'iteration': it, 'opponent': opp_name or 'self', 'samples_batches': meter.n,
-                  'gen_sec': t_gen, 'total_sec': time.time() - t0, **metrics}
+                  'games_by': 'actor' if by_actor else 'learner',
+                  'gen_sec': t_gen, 'wait_gen_sec': t_wait, 'total_sec': time.time() - t0,
+                  'hanchans_per_hour': 4 * c['seeds_per_iter'] * 3600 / max(time.time() - t0, 1e-6), **metrics}
+        if sp_cache is not None:
+            record['sp_cache'] = dict(zip(('entries', 'hits', 'misses'), sp_cache.stats()))
         if opp_name is not None:
             record['vs_opponent'] = summarize(rankings)
         log.info(f'iter {it} vs {opp_name or "self"}: batches={meter.n} ' + ' '.join(f'{k}={v:.4f}' for k, v in metrics.items()))
 
         # Suphx-style adaptive entropy bonus: alpha += beta * (H_target - H)
-        if lw.get('entropy_target') and meter.n:
-            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (lw['entropy_target'] - metrics['entropy']))
+        # The target itself can be annealed towards the end of training
+        # (hongdp/LLM_Mahjong exp102: +0.68 +- 0.28 pp from an end-of-training
+        # entropy anneal, all of it in offence).
+        ent_target = entropy_target_at(lw, it)
+        if ent_target is not None and meter.n:
+            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (ent_target - metrics['entropy']))
+            record['entropy_target'] = ent_target
         record['entropy_weight'] = ent_w
 
         # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
@@ -519,6 +883,9 @@ def run_selfplay(cfg, iterations=None):
             set_lr(opt, lr)
         record['lr'] = lr
         save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key, lr=lr, ent_w=ent_w,
+                  actor=actor.state_dict() if actor is not None else None,
+                  actor_opt=actor_opt.state_dict() if actor is not None else None,
+                  actor_config=actor.config if actor is not None else None,
                   ema=ema.net.state_dict() if ema else None)
         if it % c.get('snapshot_every', 10) == 0:
             snap = path.join(run_dir, 'snapshots', f'{it:06d}.pth')
@@ -527,17 +894,33 @@ def run_selfplay(cfg, iterations=None):
         league.save()
         ev = cfg.get('eval', {})
         if ev.get('every') and it % ev['every'] == 0 and ev.get('opponent'):
-            kind, p = ev['opponent'].split(':', 1)
-            s = evaluate(play_net(), kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
-            record['eval'] = s
-            log.info(f'eval iter {it}: {format_summary(s)}')
-            if s['avg_rank'] < best['avg_rank']:
-                best = {'avg_rank': s['avg_rank'], 'iteration': it, 'eval': s}
+            # One promotion rule (see promotion_eval): paired sequential gate
+            # vs the current best on the fixed panel, then the veto check
+            # against the extra (held-out) opponents.
+            if best_groups is None:
+                best_groups = reference_groups_for(path.join(run_dir, 'best.pth'), ev, device, run_dir)
+            s, promote, extras = promotion_eval(play_net(), ev, device, run_dir, best_groups)
+            record['eval'] = public(s)
+            if extras:
+                record['eval_extra'] = extras
+            log.info(f'eval iter {it}: {format_summary(s)} {format_eval(s)} -> {s["verdict"]}; {s["decision"]}')
+            conf = confirm_target(play_net(), ev, device, run_dir, s)
+            if conf is not None:
+                record['eval_confirm'] = public(conf)
+                log.info(f'confirm iter {it}: {format_summary(conf)} -> {conf["verdict"]}')
+                if conf['verdict'].startswith('TARGET MET'):
+                    save_ckpt(path.join(run_dir, f'target_met_{it:06d}.pth'), play_net(), critic, iteration=it)
+            if promote:
+                best = {'avg_rank': s['avg_rank'], 'avg_pt': s['avg_pt'], 'iteration': it, 'eval': public(s)}
+                best_groups = s['groups']
                 save_ckpt(path.join(run_dir, 'best.pth'), play_net(), critic, iteration=it)
                 with open(best_file, 'w') as f:
                     json.dump(best, f, indent=2)
-                log.info(f'new best at iteration {it}: avg rank {s["avg_rank"]:.4f}')
+                with open(best_groups_file, 'w') as f:
+                    json.dump(best_groups, f)
+                log.info(f'new best at iteration {it}: {s["avg_pt"]:+.2f} pt/hanchan, avg rank {s["avg_rank"]:.4f}')
         write_metrics(run_dir, record)
+    gen_pool.shutdown(wait=True)
     return it
 
 
@@ -594,11 +977,27 @@ def main(argv=None):
     le.add_argument('models', nargs='+', help='mortal:/path or hikari:/path')
     le.add_argument('--seeds', type=int, default=250)
     le.add_argument('--log-dir', default='league_eval_games')
+    ga = sub.add_parser('gauntlet', help='final acceptance vs reference model and others')
+    ga.add_argument('--ckpt', required=True)
+    ga.add_argument('opponents', nargs='+', help='first one is the reference, e.g. mortal:/path/zeus.pth')
+    ga.add_argument('--seeds', type=int, default=2500)
+    ga.add_argument('--log-dir', default='gauntlet_games')
+    ga.add_argument('--target', type=float, default=None, help='avg rank goal vs the reference (default: [eval] target)')
     ev = sub.add_parser('eval')
     ev.add_argument('--ckpt', required=True, help='hikari checkpoint, or mortal:/path')
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
     ev.add_argument('--seeds', type=int, default=250, help='each seed = 4 hanchan')
     ev.add_argument('--log-dir', default='eval_games')
+    ev.add_argument('--panel', action='store_true',
+                    help='play the promotion panel walls instead of the held-out acceptance walls')
+    ev.add_argument('--target', type=float, default=None, help='avg rank goal (default: [eval] target), e.g. 2.48')
+    cp = sub.add_parser('compare', help='paired comparison of two models on the same walls')
+    cp.add_argument('--a', required=True, help='hikari checkpoint, or mortal:/path')
+    cp.add_argument('--b', required=True, help='hikari checkpoint, or mortal:/path')
+    cp.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path, plays the other 3 seats')
+    cp.add_argument('--seeds', type=int, default=1000, help='walls (x4 hanchan) at most per model')
+    cp.add_argument('--chunk', type=int, default=250, help='walls per step of the sequential test')
+    cp.add_argument('--log-dir', default='compare_games')
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     if args.cmd == 'bc':
@@ -606,19 +1005,27 @@ def main(argv=None):
     elif args.cmd == 'train-grp':
         from .grp import train_grp
         train_grp(args.globs, args.out, steps=args.steps, device=cfg['device'])
+    elif args.cmd == 'gauntlet':
+        gauntlet(cfg, args.ckpt, args.opponents, args.seeds, args.log_dir,
+                 args.target if args.target is not None else cfg.get('eval', {}).get('target'))
     elif args.cmd == 'league-eval':
         league_eval(cfg, args.models, args.seeds, args.log_dir)
     elif args.cmd == 'gen-teacher':
         gen_teacher_games(cfg, args.teacher, args.seeds, args.out)
     elif args.cmd == 'selfplay':
         run_selfplay(cfg, args.iterations)
+    elif args.cmd == 'compare':
+        compare(cfg, args.a, args.b, args.opponent, args.seeds, args.chunk, args.log_dir)
     else:
         device = torch.device(cfg['device'])
         net = args.ckpt if args.ckpt.startswith('mortal:') else load_net(args.ckpt, device)[0]
         kind, p = args.opponent.split(':', 1)
-        s = evaluate(net, kind, p, args.seeds, device, args.log_dir)
-        print(format_summary(s))
-        print(json.dumps(s))
+        s = evaluate(net, kind, p, args.seeds, device, args.log_dir,
+                     seed_key=PANEL_KEY if args.panel else HELDOUT_KEY)
+        s['verdict'] = verdict(s, args.target if args.target is not None else cfg.get('eval', {}).get('target'))
+        print(format_summary(s), '->', s['verdict'])
+        print(format_eval(s))
+        print(json.dumps(public(s)))
 
 
 if __name__ == '__main__':

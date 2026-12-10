@@ -211,7 +211,10 @@ def load_policy(args, device):
 
 
 def main(argv=None):
+    from .cli import pre_parse_config, config_defaults, fill_ckpt
+    cfg = pre_parse_config(argv)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-c', '--config', help='shared Hikari config (see hikari/cli.py)')
     ap.add_argument('--ckpt', help='Hikari checkpoint (with trained belief heads)')
     ap.add_argument('--mortal', help='Mortal v4 checkpoint, used through init_from_mortal')
     ap.add_argument('--seeds', type=int, default=8)
@@ -235,7 +238,8 @@ def main(argv=None):
     ap.add_argument('--grp', help='GRP checkpoint for a placement-aware utility (default: score delta)')
     ap.add_argument('--pts', default='6,3,0,-9')
     ap.add_argument('--out', default='runs/search_eval.json')
-    args = ap.parse_args(argv)
+    ap.set_defaults(**config_defaults(cfg, 'search'))
+    args = fill_ckpt(ap.parse_args(argv))
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     device = torch.device(args.device)
     torch.set_grad_enabled(False)

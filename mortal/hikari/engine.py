@@ -23,6 +23,8 @@ class HikariEngine:
         enable_amp=False,
         enable_quick_eval=True,
         enable_rule_based_agari_guard=False,
+        compile=False,
+        batch_buckets=False,
     ):
         self.engine_type = 'mortal'
         self.device = device or torch.device('cpu')
@@ -35,6 +37,16 @@ class HikariEngine:
         self.enable_amp = enable_amp
         self.enable_quick_eval = enable_quick_eval
         self.enable_rule_based_agari_guard = enable_rule_based_agari_guard
+        # Padding batches to a few fixed sizes lets torch.compile(mode=
+        # 'reduce-overhead') capture CUDA graphs instead of recompiling.
+        self.batch_buckets = batch_buckets
+        self.fwd = self._fwd
+        if compile:
+            mode = 'reduce-overhead' if self.device.type == 'cuda' else 'default'
+            self.fwd = torch.compile(self._fwd, mode=mode, dynamic=not batch_buckets)
+
+    def _fwd(self, obs, masks):
+        return self.net(obs, masks, with_aux=False)['logits']
 
     def react_batch(self, obs, masks, invisible_obs):
         try:
@@ -47,9 +59,24 @@ class HikariEngine:
             raise Exception(f'{ex}\n{traceback.format_exc()}')
 
     def _react_batch(self, obs, masks):
-        obs = torch.as_tensor(np.stack(obs, axis=0), device=self.device)
-        masks = torch.as_tensor(np.stack(masks, axis=0), device=self.device)
-        logits = self.net(obs, masks, with_aux=False)['logits'].float()
+        n = len(obs)
+        obs_np = np.stack(obs, axis=0)
+        masks_np = np.stack(masks, axis=0)
+        if self.batch_buckets:
+            size = 1 << max(n - 1, 31).bit_length()   # 32, 64, 128, ...
+            if size > n:
+                obs_np = np.concatenate((obs_np, np.zeros((size - n, *obs_np.shape[1:]), obs_np.dtype)))
+                pad_mask = np.zeros((size - n, masks_np.shape[1]), masks_np.dtype)
+                pad_mask[:, -1] = True
+                masks_np = np.concatenate((masks_np, pad_mask))
+        if self.device.type == 'cuda':
+            # pinned host buffer -> async copy, half the bytes
+            obs_t = torch.from_numpy(obs_np).to(torch.float16).pin_memory().to(self.device, non_blocking=True)
+        else:
+            obs_t = torch.from_numpy(obs_np)
+        masks = torch.from_numpy(masks_np).to(self.device)
+        logits = self.fwd(obs_t.to(torch.float32) if self.device.type != 'cuda' else obs_t, masks).float()[:n]
+        masks = masks[:n]
         logp = logits.log_softmax(-1)
         greedy_actions = logits.argmax(-1)
         if self.greedy:

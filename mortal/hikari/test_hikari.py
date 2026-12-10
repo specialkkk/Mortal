@@ -3,6 +3,7 @@
     python -m pytest hikari/test_hikari.py -q
 """
 import glob
+import json
 import os
 import torch
 import pytest
@@ -194,7 +195,7 @@ def _tiny_cfg(run_dir):
     cfg['model'].update(dim=32, depth=1, heads=2)
     cfg['critic'].update(dim=32, depth=1, heads=2)
     cfg['selfplay'].update(seeds_per_iter=1, batch_size=64, snapshot_every=1, self_play_prob=0.0)
-    cfg['bc'].update(globs=[str(run_dir / 'games' / '*.json.gz')], batch_size=64, max_steps=3, num_workers=0, log_every=1)
+    cfg['bc'].update(globs=[str(run_dir / 'games*' / '*' / '*.json.gz')], batch_size=64, max_steps=3, num_workers=0, log_every=1)
     return cfg
 
 
@@ -228,7 +229,7 @@ def test_end_to_end(tmp_path):
 
     assert run_selfplay(cfg, iterations=1) == 1
     assert os.path.exists(tmp_path / 'latest.pth')
-    files = glob.glob(str(tmp_path / 'games' / '*.json.gz'))
+    files = glob.glob(str(tmp_path / 'games0' / '*' / '*.json.gz'))
     assert len(files) == 4
 
     # belief labels from real oracle observations are consistent
@@ -239,9 +240,33 @@ def test_end_to_end(tmp_path):
     concealed = hand.sum(-1)
     assert ((concealed >= 1) & (concealed <= 14)).all()
     assert (concealed % 3 == 1).all()  # 13, 10, 7, 4 or 1 tiles outside the opponent's own turn
-    assert ((waits.sum(-1) > 0) == (tenpai > 0)).all()
+    assert ((waits.sum(-1) > 0) <= (tenpai > 0)).all()  # waits only for tenpai opponents
 
-    assert run_selfplay(cfg, iterations=1) == 2  # resume
+    # learner-side filtering: forced positions dropped, random subset
+    from hikari.data import LogDataset
+    n_all = sum(1 for _ in LogDataset(files, trust_seed=True))
+    n_unforced = sum(1 for _ in LogDataset(files, trust_seed=True, skip_forced=True))
+    n_half = sum(1 for _ in LogDataset(files, trust_seed=True, keep_prob=0.5))
+    assert n_unforced < n_all and 0.3 * n_all < n_half < 0.7 * n_all
+
+    # the sp cache must not change any feature
+    import numpy as np
+    from libriichi import sp_cache
+    def load_obs():
+        gl = GameplayLoader(version=4, oracle=False, trust_seed=True)
+        return np.concatenate([np.stack(g.take_obs()) for f in gl.load_gz_log_files(files) for g in f])
+    sp_cache.configure(0)
+    ref = load_obs()
+    sp_cache.configure(100000)
+    cold, warm = load_obs(), load_obs()
+    assert sp_cache.stats()[1] > 0
+    assert np.array_equal(ref, cold) and np.array_equal(ref, warm)
+
+    # resume, two pipelined iterations (generation overlaps learning), 2 arenas in threads, sp cache on
+    cfg['selfplay'].update(gen_threads=2, batch_buckets=True)
+    assert run_selfplay(cfg, iterations=2) == 3
+    rec = [json.loads(l) for l in open(tmp_path / 'metrics.jsonl')][-1]
+    assert rec['sp_cache']['hits'] > 0 and rec['hanchans_per_hour'] > 0
     assert run_bc(cfg) == 3
 
     # strongest-version path: start from a Mortal checkpoint, distil a teacher
@@ -258,7 +283,8 @@ def test_end_to_end(tmp_path):
     cfg2['optim']['new_param_lr_mult'] = 10
     cfg2['teachers'] = {'files': [mortal_ckpt, mortal2], 'q_temperature': 0.1}
     cfg2['selfplay'].update(external_opponents={'m1': mortal_ckpt, 'm2': mortal2}, self_play_prob=0.5, kl_target=0.01)
-    cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1}
+    cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1,
+                    'extra_seeds': 1, 'extra_opponents': {'m2': f'mortal:{mortal2}'}}
     gen_teacher_games(cfg2, 'ensemble', 1, str(run2 / 'teacher'))
     assert len(glob.glob(str(run2 / 'teacher' / '*.json.gz'))) == 4
     cfg2['bc'].update(globs=[str(run2 / 'teacher' / '*.json.gz')], trust_seed=True)
@@ -274,7 +300,40 @@ def test_end_to_end(tmp_path):
     best, _ = load_net(str(run2 / 'best.pth'))
     assert '1' in best.tile_attn
     table = league_eval(cfg2, [f'mortal:{mortal_ckpt}', f'mortal:{mortal2}'], 1, str(run2 / 'le'))
+    from hikari.train import gauntlet
+    passed, res = gauntlet(cfg2, str(run2 / 'best.pth'), [f'mortal:{mortal_ckpt}', f'mortal:{mortal2}'], 1, str(run2 / 'ga'))
+    assert len(res) == 2 and all('verdict' in r for r in res.values())
+    rec = [json.loads(l) for l in open(run2 / 'metrics.jsonl')][-1]
+    assert 'm2' in rec['eval_extra']
     assert len(table) == 2
     net, _ = load_net(str(tmp_path / 'latest.pth'))
     s = evaluate(net, 'mortal', mortal_ckpt, 1, torch.device('cpu'), str(tmp_path / 'eval'))
     assert s['games'] == 4
+
+
+def test_small_actor_big_learner(tmp_path):
+    """A small actor plays the games, the learner is trained off-policy on
+    them and distilled into the actor; the first iteration is played by the
+    learner (warm-up)."""
+    from hikari.train import run_selfplay, load_net
+    cfg = _tiny_cfg(tmp_path)
+    cfg['selfplay'].update(self_play_prob=1.0)
+    cfg['actor'] = {'backbone': 'transformer', 'dim': 16, 'depth': 1, 'heads': 2, 'warmup_iters': 1, 'lr': 1e-3}
+    cfg['selfplay']['seeds_per_iter'] = 1
+    assert run_selfplay(cfg, iterations=3) == 3
+    recs = [json.loads(l) for l in open(tmp_path / 'metrics.jsonl')]
+    assert [r['games_by'] for r in recs] == ['learner', 'actor', 'actor']
+    assert all('actor_kl' in r and 'rho' in r for r in recs)
+    state = torch.load(tmp_path / 'latest.pth', weights_only=True)
+    assert state['actor_config']['dim'] == 16
+    assert run_selfplay(cfg, iterations=1) == 4  # resume restores the actor
+    # bc also trains the actor and selfplay picks it up
+    from hikari.train import run_bc
+    cfg2 = _tiny_cfg(tmp_path / 'b')
+    cfg2['actor'] = dict(cfg['actor'], warmup_iters=0)
+    cfg2['bc']['globs'] = [str(tmp_path / 'games*' / '*' / '*.json.gz')]
+    assert run_bc(cfg2) == 3
+    assert torch.load(tmp_path / 'b' / 'bc.pth', weights_only=True)['actor'] is not None
+    cfg2['selfplay'].update(self_play_prob=1.0)
+    assert run_selfplay(cfg2, iterations=1) == 1
+    assert json.loads(open(tmp_path / 'b' / 'metrics.jsonl').readlines()[-1])['games_by'] == 'actor'

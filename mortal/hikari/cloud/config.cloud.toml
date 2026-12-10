@@ -1,0 +1,174 @@
+# Cloud version of config.4090.toml (Linux, 1..N GPUs, e.g. 2x 4090D 24G / 4x 4090 24G / 5090).
+# Paths assume the data disk at /root/data (Xiangongyun); edit them for other hosts.
+# Starts from your Mortal v4 checkpoints (512 ch x 24 blocks), distils their
+# ensemble, then trains purely by ACH self-play. See README section 8.
+#
+# Put the five checkpoints in /root/data/hikari/models/ (or edit the paths below).
+#
+# Step 0  pick the base model (round robin, ~half a day):
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml league-eval --seeds 250 \
+#     mortal:/root/data/hikari/models/zeus.pth mortal:/root/data/hikari/models/Throne_v2.pth \
+#     mortal:/root/data/hikari/models/Throne_v1.pth mortal:/root/data/hikari/models/Aegis_v2.pth \
+#     mortal:/root/data/hikari/models/Lance_v3.pth
+#   -> set [init].mortal to the model with the lowest mean, keep the best 3 in [teachers].
+# Step 1  teacher games + ensemble distillation (~1-2 days):
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml gen-teacher --teacher ensemble --seeds 5000 --out /root/data/hikari/runs/teacher_games
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml train-grp /root/data/hikari/runs/teacher_games/*.json.gz --out /root/data/hikari/runs/hikari/grp.pth
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml bc
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml eval --ckpt /root/data/hikari/runs/hikari/bc.pth --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 2500
+# Step 2  ACH self-play, run as long as you like (Ctrl+C and rerun to resume):
+#   python -m hikari.train -c hikari/cloud/config.cloud.toml selfplay
+
+device = 'cuda:0'
+run_dir = '/root/data/hikari/runs/hikari'
+amp = true                     # bf16 autocast
+ema_decay = 0.999              # eval / snapshots / best.pth use EMA weights
+compile = true                 # torch.compile for the learner (Linux)
+
+[init]
+mortal = '/root/data/hikari/models/zeus.pth'     # replace with the round-robin winner
+q_temperature = 0.1
+
+[teachers]
+files = [
+    '/root/data/hikari/models/zeus.pth',
+    '/root/data/hikari/models/Throne_v2.pth',
+    '/root/data/hikari/models/Lance_v3.pth',
+]
+q_temperature = 0.1
+
+[model]
+backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
+attn_after_blocks = [8, 16, 24]  # zero-initialised tile attention blocks (+7.9M params), warm start unchanged
+attn_heads = 8
+attn_mlp_ratio = 2
+
+[actor]                        # small network plays the self-play games, the big learner learns
+enabled = true                 # false = the learner plays its own games (on-policy, ~3-6x slower)
+backbone = 'mortal'            # 256 ch x 12 blocks: ~1/8 of the learner's compute per position
+conv_channels = 256
+num_blocks = 12
+freeze_bn = false
+lr = 3e-4
+warmup_iters = 3               # first iterations are played by the learner while the actor is distilled
+rho_bar = 1.0                  # V-trace truncation of pi_learner / pi_actor
+distill_weight = 1.0
+
+[critic]
+dim = 192
+depth = 4
+heads = 6
+
+[reward]
+# GRP trained on the teacher games (train-grp above), or a Mortal GRP checkpoint.
+grp_state_file = '/root/data/hikari/runs/hikari/grp.pth'
+# Tenhou Houou-like placement points (+90/+45/0/-135 scaled): strongly avoid 4th,
+# which is what stable dan measures. Mortal's default [6,4,2,0] treats all gaps equally.
+pts = [6.0, 3.0, 0.0, -9.0]
+
+[optim]
+lr = 2e-5                      # distillation from an already strong init: small lr
+selfplay_lr = 5e-6
+weight_decay = 0.01
+max_grad_norm = 1.0
+warmup_steps = 500
+new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x faster than the inherited ResNet
+
+[loss]
+policy_loss = 'ach'
+ratio_clip = 0.5
+logit_threshold = 6.0
+entropy_weight = 5e-4
+entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
+entropy_beta = 1e-4
+anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
+anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
+value_weight = 0.5
+rank_weight = 0.1
+critic_weight = 0.5
+hand_weight = 0.05
+tenpai_weight = 0.1
+wait_weight = 0.1
+
+[bc]
+globs = ['/root/data/hikari/runs/teacher_games/*.json.gz']
+trust_seed = true
+soft_targets = true            # match the teacher ensemble's distribution
+batch_size = 512
+epochs = 2
+num_workers = 4
+file_batch_size = 20
+log_every = 100
+save_every = 2000
+
+[selfplay]
+seeds_per_iter = 500           # 2,000 hanchans per iteration
+batch_size = 512               # 24 GB cards (4090/4090D); 1024 for 32 GB+
+temperature = 1.0
+self_play_prob = 0.8           # other 20%: your models + past snapshots (PFSP); those are big nets, so slower
+critic_warmup_iters = 5
+kl_target = 0.01
+min_lr = 1e-7
+max_lr = 3e-5
+snapshot_every = 10
+max_snapshots = 20
+num_workers = 0               # data is loaded in-process (rayon, all cores) so the sp cache is shared
+# throughput (see README section 9)
+sp_cache = true                # reuse v4 single-player EV tables between playing and training
+sp_cache_entries = 1000000     # ~150 entries per hanchan, a few KB each
+pipeline = true                # play iteration k+1 while learning on iteration k
+gen_threads = 'auto'           # = one arena per GPU; Rust uses every CPU core inside it
+skip_forced = true             # no learner step on single-legal-action positions
+train_fraction = 0.5           # learner sees a random half of the positions (GPU-bound)
+batch_buckets = true           # pad inference batches to 32/64/128/... sizes
+compile_inference = true       # torch.compile + CUDA graphs for the actors
+actor_devices = 'auto'         # every visible GPU runs arenas; learner on `device`
+[selfplay.external_opponents]
+# zeus is the final yardstick: kept OUT of the training opponents so the agent
+# cannot just learn to exploit it (it is still the init and one of the teachers).
+Throne_v1 = '/root/data/hikari/models/Throne_v1.pth'
+Throne_v2 = '/root/data/hikari/models/Throne_v2.pth'
+# Aegis_v2 is held out as well: never trained against, used only to check generalisation.
+Lance_v3 = '/root/data/hikari/models/Lance_v3.pth'
+
+[eval]
+every = 10
+opponent = 'mortal:/root/data/hikari/models/zeus.pth'   # your strongest model
+seeds = 1000                   # 4,000 duplicate hanchans on the same fixed walls every time
+# Unified promotion rule (README section 0): best.pth moves only if BOTH
+#  1) the sequential paired gate vs the current best passes: 250 walls at a
+#     time on the same walls, stop once the candidate trails by futility_z
+#     standard errors; after the full panel it must lead by promote_z SE
+#     in Tenhou placement points; and
+#  2) the candidate is not significantly weaker than any extra opponent
+#     (anti-overfitting to zeus; only checked when step 1 says promote).
+chunk_seeds = 250
+futility_z = 2.0
+promote_z = 1.0
+min_walls = 250
+pts = [90, 45, 0, -135]        # Tenhou Houou placement points: what stable dan measures
+extra_seeds = 250              # 1,000 hanchans per extra opponent
+target = 2.48                  # goal: avg rank <= 2.48 vs 3x zeus (equal = 2.50); TARGET MET only on fresh walls
+confirm_seeds = 5000           # full screening eval <= target -> confirm on 20,000 fresh duplicate hanchans (-> target_met_<iter>.pth)
+[eval.extra_opponents]
+Throne_v2 = 'mortal:/root/data/hikari/models/Throne_v2.pth'
+Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out
+
+# Read by `python -m hikari -c <this file> prism ...` (any flag of hikari.prism;
+# top_k = 3 is --top-k 3). --ckpt defaults to <run_dir>/best.pth, --grp to
+# [reward].grp_state_file, and `prism loop` promotes with the [eval] rule above.
+[prism]
+rollouts = 8
+top_k = 3
+discards = 'danger'            # riichi / calls always; discards only when an opponent is in riichi
+tau = 0.5                      # GRP placement utility [6, 3, 0, -9] = Tenhou points / 15
+lr = 1e-5
+anchor_kl = 0.1
+games = 64
+
+# Read by `python -m hikari -c <this file> search-eval ...`.
+[search]
+worlds = 16
+top_k = 3
+discards = 'danger'
+belief = 'uniform'             # switch to 'model' once the belief heads are trained (after bc / selfplay)

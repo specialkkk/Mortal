@@ -584,7 +584,42 @@ impl PlayerState {
             calc_shanten_down: false,
         };
 
-        let mut max_ev_table = sp_calc.calc(init_state, can_discard, tsumos_left, cur_shanten)?;
+        let mut max_ev_table = if super::sp_cache::enabled() {
+            // Exact calculator input as the key, so a hit is identical to a recomputation.
+            let mut key = Vec::with_capacity(128);
+            key.extend_from_slice(&init_state.tehai);
+            key.extend(init_state.akas_in_hand.iter().map(|&b| b as u8));
+            key.extend_from_slice(&init_state.tiles_seen);
+            key.extend(init_state.akas_seen.iter().map(|&b| b as u8));
+            for v in [&self.chis, &self.pons, &self.minkans, &self.ankans] {
+                key.push(v.len() as u8);
+                key.extend_from_slice(v);
+            }
+            key.push(self.dora_indicators.len() as u8);
+            key.extend(self.dora_indicators.iter().map(|t| t.as_u8()));
+            key.extend_from_slice(&[
+                self.tehai_len_div3,
+                self.is_menzen as u8,
+                self.bakaze.as_u8(),
+                self.jikaze.as_u8(),
+                num_doras_in_fuuro,
+                prefer_riichi as u8,
+                calc_double_riichi as u8,
+                calc_haitei as u8,
+                can_discard as u8,
+                tsumos_left,
+                cur_shanten as u8,
+            ]);
+            if let Some(hit) = super::sp_cache::get(&key) {
+                hit
+            } else {
+                let table = sp_calc.calc(init_state, can_discard, tsumos_left, cur_shanten)?;
+                super::sp_cache::put(key, &table);
+                table
+            }
+        } else {
+            sp_calc.calc(init_state, can_discard, tsumos_left, cur_shanten)?
+        };
         if is_discard_after_riichi {
             max_ev_table[0].tile = self.last_self_tsumo.unwrap();
         }

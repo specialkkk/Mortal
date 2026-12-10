@@ -4,6 +4,7 @@ mod getter;
 mod item;
 mod obs_repr;
 mod player_state;
+pub(crate) mod sp_cache;
 mod sp_tables;
 mod update;
 

@@ -150,6 +150,7 @@ fn libriichi(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     consts::register_module(py, name, m)?;
     state::register_module(py, name, m)?;
+    state::sp_cache::register_module(py, name, m)?;
     dataset::register_module(py, name, m)?;
     arena::register_module(py, name, m)?;
     stat::register_module(py, name, m)?;
