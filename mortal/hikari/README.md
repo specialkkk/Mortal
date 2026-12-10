@@ -435,3 +435,30 @@ kanachan、Akochan、mjx、Mahjax、hydra、RiichiEnv、RiichiLM、Meowjong、wi
 * **kanachan**：雀魂大规模牌谱 + Transformer，牌作为 token，不用人工特征；没有公开权重和强度。
 * **RiichiEnv**：Rust 高速环境，兼容 Mortal 的 mjai 流程，可作为第二套规则引擎做交叉验证。
 * **Akochan、MajsoulAI、Archer**：基于期望值计算或未公开训练方法，没有可直接复用的训练代码。
+
+## 14. 长时间运行：守护程序与内存（`hikari.supervise`）
+
+所有长任务（自对弈、生成老师牌谱、训练 GRP、评估）都通过守护程序运行：
+
+```bash
+# Linux / 云服务器（从 mortal/ 目录运行）
+python -m hikari.supervise -c hikari/cloud/config.cloud.toml --detach -- selfplay
+# Windows 笔记本
+python -m hikari.supervise -c D:/majhongai/train_4090.toml --detach -- selfplay
+# 多步流水线：每一步都检查产出，缺了就停（退出码 4），不会带着缺失数据继续往下跑
+python -m hikari.supervise -c cfg.toml --expect "runs/teacher/**/*.json.gz" -- gen-teacher --out runs/teacher --seeds 1000 \
+  && python -m hikari.supervise -c cfg.toml --expect runs/hikari/grp.pth -- train-grp "runs/teacher/**/*.json.gz" --out runs/hikari/grp.pth \
+  && python -m hikari.supervise -c cfg.toml --detach -- selfplay
+```
+
+| 功能 | 做法 |
+|---|---|
+| 后台独立运行 | `--detach` 在新会话/进程组里重新启动自己，关掉终端、SSH 或对话都不会停；`supervisor.pid` 防止同一个 run_dir 跑两个 |
+| 崩溃重启 | 子进程失败后退避重启（30 秒起，翻倍，最多 10 分钟），`selfplay` 自动从 `latest.pth` 续训（检查点原子写入）；`--restart-window` 小时内失败超过 `--max-restarts` 次就放弃（退出码 3） |
+| 卡死检测 | 子进程每 30 秒写一次心跳；心跳 10 分钟没更新，或者 `--stall-hours` 小时 run_dir 没有任何进展，就杀掉重启 |
+| 启动前检测内存 | 可用内存不少于 `--min-free-ram-gb`（默认 4），每块 GPU 空闲显存不少于 `--min-free-vram-gb`（默认 2），不够就等，最多等 `--preflight-wait` 分钟，之后降一档再启动 |
+| 全程监控内存 | 每分钟把空闲内存、子进程常驻内存、GPU 显存写进 `memory.csv`；每轮的 `metrics.jsonl` 也记录 `mem_free_gb`、`mem_proc_gb`、`cuda_peak_alloc_gb`、`cuda_reserved_gb` |
+| 留出余量、自动降档 | `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，每个进程最多用 90% 显存（`cuda_memory_fraction` / `--memory-fraction`）；显存或内存不足失败（或空闲内存连续两次低于 `--critical-free-ram-gb`，抢在系统随机杀进程之前）时，先把 `batch_size` 乘 0.75，再降 `seeds_per_iter`，结果记在 `supervise_overrides.toml` 里，以后重启都沿用 |
+| 用完即释放 | 每轮结束释放本轮的对局、数据加载器、策略快照和最后一个 batch，然后 `gc.collect()` 加 `torch.cuda.empty_cache()` |
+
+日志：`supervise.log`（守护程序）、`train.log`（训练输出）、`memory.csv`、`effective_config.toml`（实际使用的配置）。停止：Linux 用 `kill $(cat supervisor.pid)`，守护程序会先停掉训练进程再退出；Windows 用 `taskkill /T /F /PID <supervisor.pid 里的进程号>`，`/T` 会连同训练进程一起结束。

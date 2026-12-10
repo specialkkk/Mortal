@@ -9,6 +9,7 @@ See hikari/README.md for the design.
 """
 import argparse
 import copy
+import gc
 import glob
 import json
 import logging
@@ -225,6 +226,19 @@ class Meter:
 
     def mean(self):
         return {k: v / max(self.n, 1) for k, v in self.sums.items()}
+
+
+def memory_stats(device):
+    """RAM / VRAM figures logged with every iteration's metrics."""
+    from .memory import GB, process_rss, system_memory
+    total, avail = system_memory()
+    m = {'mem_proc_gb': round(process_rss(os.getpid(), children=False) / GB, 2)}
+    if avail is not None:
+        m['mem_free_gb'] = round(avail / GB, 2)
+    if device.type == 'cuda':
+        m['cuda_peak_alloc_gb'] = round(torch.cuda.max_memory_allocated(device) / GB, 2)
+        m['cuda_reserved_gb'] = round(torch.cuda.memory_reserved(device) / GB, 2)
+    return m
 
 
 def write_metrics(run_dir, record):
@@ -997,8 +1011,17 @@ def run_selfplay(cfg, iterations=None):
                 with open(best_groups_file, 'w') as f:
                     json.dump(best_groups, f)
                 log.info(f'new best at iteration {it}: {s["avg_pt"]:+.2f} pt/hanchan, avg rank {s["avg_rank"]:.4f}')
+        record.update(memory_stats(device))
         write_metrics(run_dir, record)
         last_busy = time.time() - t0
+        # release this iteration's data right away (games, loader, snapshots,
+        # last batch) instead of keeping it alive until the next iteration
+        loader = learner_old = behaviour = files = rankings = batch = None
+        obs = inv = actions = masks = rewards = ranks = out = logits = loss = None
+        gc.collect()
+        if device.type == 'cuda':
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
     gen_pool.shutdown(wait=True)
     return it
 
