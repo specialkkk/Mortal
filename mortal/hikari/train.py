@@ -1,0 +1,442 @@
+"""Hikari training entry point.
+
+    cd mortal
+    python -m hikari.train -c hikari/config.example.toml bc        # stage 1: warm start from logs
+    python -m hikari.train -c hikari/config.example.toml selfplay  # stage 2: ACH self-play league
+    python -m hikari.train -c hikari/config.example.toml eval --ckpt runs/x/latest.pth --opponent mortal:/path/mortal.pth --seeds 2500
+
+See hikari/README.md for the design.
+"""
+import argparse
+import copy
+import glob
+import json
+import logging
+import math
+import os
+import secrets
+import shutil
+import time
+from os import path
+
+import toml
+import torch
+from torch.utils.data import DataLoader
+
+from .data import LogDataset, RewardFn, to_device
+from .engine import HikariEngine
+from .league import League
+from .losses import POLICY_LOSSES, belief_loss, entropy, kl_to_anchor
+from .model import HikariNet, OracleCritic, belief_targets, parameter_count
+from .stats import format_summary, summarize
+
+log = logging.getLogger('hikari')
+
+
+# --------------------------------------------------------------------------
+# helpers
+
+def build_models(cfg, device):
+    version = cfg['model'].get('version', 4)
+    net = HikariNet(**cfg['model']).to(device)
+    critic = OracleCritic(version=version, **cfg['critic']).to(device)
+    return net, critic
+
+
+def build_optimizer(cfg, *modules):
+    o = cfg['optim']
+    decay, no_decay = [], []
+    for m in modules:
+        for name, p in m.named_parameters():
+            (decay if p.ndim >= 2 and 'emb' not in name and 'tokens' not in name and 'rel_bias' not in name else no_decay).append(p)
+    return torch.optim.AdamW(
+        [{'params': decay, 'weight_decay': o.get('weight_decay', 0.01)}, {'params': no_decay, 'weight_decay': 0.0}],
+        lr=o['lr'], betas=tuple(o.get('betas', (0.9, 0.999))), eps=o.get('eps', 1e-8),
+    )
+
+
+def lr_lambda(warmup, total, final_ratio=0.1):
+    def f(step):
+        if warmup > 0 and step < warmup:
+            return (step + 1) / warmup
+        if total <= 0:
+            return 1.0
+        t = min((step - warmup) / max(total - warmup, 1), 1.0)
+        return final_ratio + (1 - final_ratio) * 0.5 * (1 + math.cos(math.pi * t))
+    return f
+
+
+def save_ckpt(file, net, critic, optimizer=None, **extra):
+    state = {
+        'net': net.state_dict(),
+        'net_config': net.config,
+        'critic': critic.state_dict() if critic is not None else None,
+        'critic_config': critic.config if critic is not None else None,
+        'timestamp': time.time(),
+        **extra,
+    }
+    if optimizer is not None:
+        state['optimizer'] = optimizer.state_dict()
+    tmp = file + '.tmp'
+    torch.save(state, tmp)
+    os.replace(tmp, file)
+
+
+def load_net(file, device='cpu'):
+    state = torch.load(file, weights_only=True, map_location='cpu')
+    net = HikariNet(**state['net_config'])
+    net.load_state_dict(state['net'])
+    return net.to(device), state
+
+
+def load_mortal_engine(state_file, device, name):
+    from model import Brain, DQN
+    from engine import MortalEngine
+    state = torch.load(state_file, weights_only=True, map_location='cpu')
+    c = state['config']
+    version = c['control'].get('version', 1)
+    brain = Brain(version=version, conv_channels=c['resnet']['conv_channels'], num_blocks=c['resnet']['num_blocks']).eval()
+    dqn = DQN(version=version).eval()
+    brain.load_state_dict(state['mortal'])
+    dqn.load_state_dict(state['current_dqn'])
+    return MortalEngine(
+        brain, dqn, is_oracle=False, version=version, device=device,
+        enable_amp=device.type == 'cuda', enable_rule_based_agari_guard=True, name=name,
+    )
+
+
+def opponent_engine(spec_kind, spec_path, device, name, temperature=1.0, greedy=True):
+    if spec_kind == 'mortal':
+        return load_mortal_engine(spec_path, device, name)
+    net, _ = load_net(spec_path, device)
+    return HikariEngine(net, name=name, device=device, temperature=temperature, greedy=greedy,
+                        enable_amp=device.type == 'cuda')
+
+
+def aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version):
+    lw = cfg['loss']
+    hand, tenpai, waits = belief_targets(inv, version)
+    hand_ce, tenpai_bce, wait_bce = belief_loss(out, hand, tenpai, waits)
+    value_mse = torch.nn.functional.mse_loss(out['value'], rewards)
+    rank_ce = torch.nn.functional.cross_entropy(out['rank_logits'], ranks)
+    v_crit = critic(obs, inv)
+    critic_mse = torch.nn.functional.mse_loss(v_crit, rewards)
+    total = (
+        lw['value_weight'] * value_mse
+        + lw['rank_weight'] * rank_ce
+        + lw['critic_weight'] * critic_mse
+        + lw['hand_weight'] * hand_ce
+        + lw['tenpai_weight'] * tenpai_bce
+        + lw['wait_weight'] * wait_bce
+    )
+    stats = dict(value_mse=value_mse, rank_ce=rank_ce, critic_mse=critic_mse,
+                 hand_ce=hand_ce, tenpai_bce=tenpai_bce, wait_bce=wait_bce)
+    return total, stats, v_crit
+
+
+class Meter:
+    def __init__(self):
+        self.sums, self.n = {}, 0
+
+    def add(self, d):
+        for k, v in d.items():
+            self.sums[k] = self.sums.get(k, 0.0) + float(v.detach() if torch.is_tensor(v) else v)
+        self.n += 1
+
+    def mean(self):
+        return {k: v / max(self.n, 1) for k, v in self.sums.items()}
+
+
+def write_metrics(run_dir, record):
+    with open(path.join(run_dir, 'metrics.jsonl'), 'a') as f:
+        f.write(json.dumps(record) + '\n')
+
+
+def make_loader(cfg_section, files, cfg, reward_fn, player_names, trust_seed):
+    ds = LogDataset(
+        files,
+        version=cfg['model'].get('version', 4),
+        reward_fn=reward_fn,
+        player_names=player_names,
+        trust_seed=trust_seed,
+        file_batch_size=cfg_section.get('file_batch_size', 10),
+        num_epochs=cfg_section.get('epochs', 1),
+    )
+    return DataLoader(ds, batch_size=cfg_section['batch_size'], num_workers=cfg_section.get('num_workers', 0),
+                      pin_memory=torch.cuda.is_available(), drop_last=True)
+
+
+def make_reward_fn(cfg):
+    r = cfg.get('reward', {})
+    return RewardFn(r.get('grp_state_file') or None, r.get('grp_network'), r.get('pts', (6.0, 4.0, 2.0, 0.0)))
+
+
+# --------------------------------------------------------------------------
+# stage 1: behaviour cloning + auxiliary heads from logs
+
+def run_bc(cfg):
+    c = cfg['bc']
+    device = torch.device(cfg['device'])
+    run_dir = cfg['run_dir']
+    os.makedirs(run_dir, exist_ok=True)
+    version = cfg['model'].get('version', 4)
+
+    net, critic = build_models(cfg, device)
+    log.info(f'net params: {parameter_count(net):,}, critic params: {parameter_count(critic):,}')
+    opt = build_optimizer(cfg, net, critic)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda(cfg['optim'].get('warmup_steps', 0), c.get('max_steps', 0)))
+
+    files = sorted(f for g in c['globs'] for f in glob.glob(g, recursive=True))
+    log.info(f'bc files: {len(files):,}')
+    loader = make_loader(c, files, cfg, make_reward_fn(cfg), c.get('player_names') or None, trust_seed=c.get('trust_seed', False))
+    amp = device.type == 'cuda' and cfg.get('amp', True)
+
+    steps, meter = 0, Meter()
+    max_steps = c.get('max_steps', 0)
+    net.train(); critic.train()
+    for batch in loader:
+        obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            out = net(obs, masks)
+            bc_ce = torch.nn.functional.cross_entropy(out['logits'].float(), actions)
+            aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
+            loss = bc_ce + aux
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(critic.parameters()), cfg['optim'].get('max_grad_norm', 1.0))
+        opt.step(); sched.step()
+        with torch.no_grad():
+            acc = (out['logits'].argmax(-1) == actions).float().mean()
+        meter.add({'bc_ce': bc_ce, 'acc': acc, **stats})
+        steps += 1
+        if steps % c.get('log_every', 100) == 0:
+            m = meter.mean(); meter = Meter()
+            log.info(f'bc step {steps}: ' + ' '.join(f'{k}={v:.4f}' for k, v in m.items()))
+            write_metrics(run_dir, {'stage': 'bc', 'step': steps, **m})
+        if steps % c.get('save_every', 1000) == 0:
+            save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps)
+        if max_steps and steps >= max_steps:
+            break
+    save_ckpt(path.join(run_dir, 'bc.pth'), net, critic, opt, steps=steps)
+    log.info(f'bc finished after {steps} steps')
+    return steps
+
+
+# --------------------------------------------------------------------------
+# stage 2: ACH self-play league
+
+def selfplay_games(engine_trainee, engine_opp, log_dir, seed_start, seed_count):
+    from libriichi.arena import OneVsThree
+    if path.isdir(log_dir):
+        shutil.rmtree(log_dir)
+    env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
+    rankings = env.py_vs_py(challenger=engine_trainee, champion=engine_opp, seed_start=seed_start, seed_count=seed_count)
+    files = sorted(glob.glob(path.join(log_dir, '*.json.gz')))
+    return rankings, files
+
+
+def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
+    """1 trainee vs 3 opponents, duplicate seating (each wall played 4 times,
+    trainee in every seat), greedy play on both sides."""
+    from libriichi.arena import OneVsThree
+    chal = HikariEngine(net, name='hikari', device=device, greedy=True, enable_amp=device.type == 'cuda')
+    opp = opponent_engine(opp_kind, opp_path, device, 'opponent', greedy=True)
+    if path.isdir(log_dir):
+        shutil.rmtree(log_dir)
+    env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
+    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(100000, seed_key), seed_count=seeds)
+    return summarize(rankings)
+
+
+def run_selfplay(cfg, iterations=None):
+    c = cfg['selfplay']
+    lw = cfg['loss']
+    device = torch.device(cfg['device'])
+    run_dir = cfg['run_dir']
+    os.makedirs(path.join(run_dir, 'snapshots'), exist_ok=True)
+    version = cfg['model'].get('version', 4)
+    temperature = c.get('temperature', 1.0)
+    policy_loss_fn = POLICY_LOSSES[lw.get('policy_loss', 'ach')]
+
+    net, critic = build_models(cfg, device)
+    opt = build_optimizer(cfg, net, critic)
+    latest = path.join(run_dir, 'latest.pth')
+    bc_file = path.join(run_dir, 'bc.pth')
+    it, seed_cursor = 0, 0
+    seed_key = secrets.randbits(63)
+    if path.exists(latest):
+        state = torch.load(latest, weights_only=True, map_location=device)
+        net.load_state_dict(state['net']); critic.load_state_dict(state['critic'])
+        if 'optimizer' in state:
+            opt.load_state_dict(state['optimizer'])
+        it, seed_cursor, seed_key = state['iteration'], state['seed_cursor'], state['seed_key']
+        log.info(f'resumed from iteration {it}')
+    elif path.exists(bc_file):
+        state = torch.load(bc_file, weights_only=True, map_location=device)
+        net.load_state_dict(state['net']); critic.load_state_dict(state['critic'])
+        log.info('initialised from bc.pth')
+    else:
+        log.warning('no bc.pth found, starting self-play from scratch')
+    for g in opt.param_groups:
+        g['lr'] = cfg['optim']['selfplay_lr']
+
+    anchor = None
+    if lw.get('anchor_kl_weight', 0) > 0 and path.exists(bc_file):
+        anchor, _ = load_net(bc_file, device)
+        anchor.eval().requires_grad_(False)
+
+    league = League(
+        path.join(run_dir, 'league.json'),
+        self_play_prob=c.get('self_play_prob', 0.6),
+        max_snapshots=c.get('max_snapshots', 20),
+        external=c.get('external_opponents', {}),
+    )
+    reward_fn = make_reward_fn(cfg)
+    amp = device.type == 'cuda' and cfg.get('amp', True)
+    iterations = iterations or c.get('iterations', 0)
+    end_it = it + iterations if iterations else math.inf
+
+    while it < end_it:
+        t0 = time.time()
+        behaviour = copy.deepcopy(net).eval().requires_grad_(False)
+
+        # ---- 1. generate games
+        opp_name = league.pick()
+        trainee = HikariEngine(behaviour, name='trainee', device=device, temperature=temperature, enable_amp=amp)
+        if opp_name is None:
+            opp_engine = HikariEngine(behaviour, name='trainee', device=device, temperature=temperature, enable_amp=amp)
+        else:
+            m = league.members[opp_name]
+            opp_engine = opponent_engine(m['kind'], m['path'], device, 'opponent', temperature=temperature, greedy=False)
+        game_dir = path.join(run_dir, 'games')
+        seeds = c['seeds_per_iter']
+        rankings, files = selfplay_games(trainee, opp_engine, game_dir, (seed_cursor, seed_key), seeds)
+        seed_cursor += seeds
+        if opp_name is not None:
+            s = summarize(rankings)
+            league.record(opp_name, s['avg_rank'], s['games'])
+        t_gen = time.time() - t0
+
+        # ---- 2. learn from the trainee seats
+        loader = make_loader(c, files, cfg, reward_fn, ['trainee'], trust_seed=True)
+        net.train(); critic.train()
+        meter = Meter()
+        anchor_w = lw.get('anchor_kl_weight', 0) * (lw.get('anchor_kl_decay', 1.0) ** it)
+        for batch in loader:
+            obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
+            with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                old_logits = behaviour(obs, masks, with_aux=False)['logits'].float()
+                old_logp_a = (old_logits / temperature).log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+                baseline = critic(obs, inv).float()
+                anchor_logits = anchor(obs, masks, with_aux=False)['logits'].float() if anchor is not None and anchor_w > 0 else None
+            adv = rewards - baseline
+            if lw.get('adv_norm', True):
+                adv = adv / adv.std().clamp_min(1e-6)
+
+            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+                out = net(obs, masks)
+                logits = out['logits'].float()
+                pl, pstats = policy_loss_fn(
+                    logits / temperature, old_logp_a, masks, actions, adv,
+                    ratio_clip=lw.get('ratio_clip', 0.5), logit_threshold=lw.get('logit_threshold', 6.0),
+                )
+                ent = entropy(logits, masks)
+                aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
+                loss = pl - lw.get('entropy_weight', 1e-3) * ent + aux
+                if anchor_logits is not None:
+                    akl = kl_to_anchor(logits, anchor_logits, masks)
+                    loss = loss + anchor_w * akl
+                    stats['anchor_kl'] = akl
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(list(net.parameters()) + list(critic.parameters()), cfg['optim'].get('max_grad_norm', 1.0))
+            opt.step()
+            meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats})
+        it += 1
+        metrics = meter.mean()
+        record = {'stage': 'selfplay', 'iteration': it, 'opponent': opp_name or 'self', 'samples_batches': meter.n,
+                  'gen_sec': t_gen, 'total_sec': time.time() - t0, **metrics}
+        if opp_name is not None:
+            record['vs_opponent'] = summarize(rankings)
+        log.info(f'iter {it} vs {opp_name or "self"}: batches={meter.n} ' + ' '.join(f'{k}={v:.4f}' for k, v in metrics.items()))
+
+        # ---- 3. snapshot / league / eval
+        save_ckpt(latest, net, critic, opt, iteration=it, seed_cursor=seed_cursor, seed_key=seed_key)
+        if it % c.get('snapshot_every', 10) == 0:
+            snap = path.join(run_dir, 'snapshots', f'{it:06d}.pth')
+            save_ckpt(snap, net, None)
+            league.add_snapshot(f'snap{it:06d}', snap)
+        league.save()
+        ev = cfg.get('eval', {})
+        if ev.get('every') and it % ev['every'] == 0 and ev.get('opponent'):
+            kind, p = ev['opponent'].split(':', 1)
+            s = evaluate(net, kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
+            record['eval'] = s
+            log.info(f'eval iter {it}: {format_summary(s)}')
+        write_metrics(run_dir, record)
+    return it
+
+
+# --------------------------------------------------------------------------
+
+DEFAULTS = {
+    'device': 'cuda:0' if torch.cuda.is_available() else 'cpu',
+    'run_dir': 'runs/hikari',
+    'amp': True,
+    'model': {'version': 4, 'dim': 256, 'depth': 8, 'heads': 8},
+    'critic': {'dim': 192, 'depth': 4, 'heads': 6},
+    'optim': {'lr': 3e-4, 'selfplay_lr': 3e-5, 'weight_decay': 0.01, 'max_grad_norm': 1.0, 'warmup_steps': 2000},
+    'loss': {
+        'policy_loss': 'ach', 'ratio_clip': 0.5, 'logit_threshold': 6.0, 'adv_norm': True,
+        'entropy_weight': 1e-3, 'anchor_kl_weight': 0.05, 'anchor_kl_decay': 0.995,
+        'value_weight': 0.5, 'rank_weight': 0.1, 'critic_weight': 0.5,
+        'hand_weight': 0.05, 'tenpai_weight': 0.1, 'wait_weight': 0.1,
+    },
+    'bc': {'globs': [], 'batch_size': 512, 'max_steps': 0, 'file_batch_size': 10, 'num_workers': 4, 'epochs': 1},
+    'selfplay': {'seeds_per_iter': 250, 'batch_size': 512, 'temperature': 1.0, 'self_play_prob': 0.6,
+                 'snapshot_every': 10, 'max_snapshots': 20, 'epochs': 1, 'external_opponents': {}},
+    'eval': {},
+}
+
+
+def load_config(file):
+    cfg = copy.deepcopy(DEFAULTS)
+    if file:
+        user = toml.load(file)
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def main(argv=None):
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    ap = argparse.ArgumentParser()
+    ap.add_argument('-c', '--config')
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('bc')
+    sp = sub.add_parser('selfplay'); sp.add_argument('--iterations', type=int)
+    ev = sub.add_parser('eval')
+    ev.add_argument('--ckpt', required=True)
+    ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
+    ev.add_argument('--seeds', type=int, default=250, help='each seed = 4 hanchan')
+    ev.add_argument('--log-dir', default='eval_games')
+    args = ap.parse_args(argv)
+    cfg = load_config(args.config)
+    if args.cmd == 'bc':
+        run_bc(cfg)
+    elif args.cmd == 'selfplay':
+        run_selfplay(cfg, args.iterations)
+    else:
+        device = torch.device(cfg['device'])
+        net, _ = load_net(args.ckpt, device)
+        kind, p = args.opponent.split(':', 1)
+        s = evaluate(net, kind, p, args.seeds, device, args.log_dir)
+        print(format_summary(s))
+        print(json.dumps(s))
+
+
+if __name__ == '__main__':
+    main()

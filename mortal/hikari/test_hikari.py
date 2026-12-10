@@ -1,0 +1,183 @@
+"""Run from the ``mortal`` directory (libriichi.so must be built and copied there):
+
+    python -m pytest hikari/test_hikari.py -q
+"""
+import glob
+import os
+import torch
+import pytest
+
+from libriichi.consts import obs_shape, oracle_obs_shape, ACTION_SPACE
+from hikari.model import HikariNet, OracleCritic, belief_targets
+from hikari.losses import ach_policy_loss, ppo_policy_loss, centered_logits, entropy, kl_to_anchor
+from hikari.stats import summarize, stable_dan
+from hikari.league import League
+
+TINY = dict(version=4, dim=32, depth=1, heads=2)
+
+
+def random_batch(b=8):
+    obs = torch.rand(b, *obs_shape(4))
+    masks = torch.rand(b, ACTION_SPACE) < 0.5
+    masks[:, 0] = True
+    return obs, masks
+
+
+def test_shapes():
+    net = HikariNet(**TINY)
+    obs, masks = random_batch()
+    out = net(obs, masks)
+    assert out['logits'].shape == (8, ACTION_SPACE)
+    assert torch.isinf(out['logits'][~masks]).all()
+    assert torch.isfinite(out['logits'][masks]).all()
+    assert out['hand_logits'].shape == (8, 3, 34, 5)
+    assert out['wait_logits'].shape == (8, 3, 34)
+    assert out['tenpai_logits'].shape == (8, 3)
+    critic = OracleCritic(version=4, dim=32, depth=1, heads=2)
+    v = critic(obs, torch.rand(8, *oracle_obs_shape(4)))
+    assert v.shape == (8,)
+
+
+def test_discard_head_is_tile_equivariant():
+    """Swapping two tile columns of the observation (with the tile embedding
+    and relative bias neutralised) swaps the corresponding discard logits."""
+    net = HikariNet(**TINY).eval()
+    with torch.no_grad():
+        net.encoder.tile_emb.zero_()
+        for blk in net.encoder.blocks:
+            blk.attn.rel_bias.zero_()
+    obs, _ = random_batch(2)
+    perm = torch.arange(34)
+    perm[[2, 30]] = perm[[30, 2]]
+    a = net(obs, with_aux=False)['logits'][:, :34]
+    b = net(obs[:, :, perm], with_aux=False)['logits'][:, :34]
+    assert torch.allclose(a[:, perm], b, atol=1e-5)
+
+
+def test_ach_gate():
+    logits = torch.zeros(4, 3, requires_grad=True)
+    masks = torch.ones(4, 3, dtype=torch.bool)
+    actions = torch.zeros(4, dtype=torch.int64)
+    old = torch.full((4,), torch.log(torch.tensor(1 / 3)))
+    adv = torch.tensor([1., -1., 1., -1.])
+    loss, stats = ach_policy_loss(logits, old, masks, actions, adv)
+    loss.backward()
+    # positive advantage pushes the chosen logit up, negative pushes it down
+    assert logits.grad[0, 0] < 0 and logits.grad[1, 0] > 0
+    assert stats['gate_frac'] == 1
+
+    # beyond the logit threshold a positive-advantage sample stops updating
+    big = torch.tensor([[10., 0., 0.]], requires_grad=True)
+    loss, stats = ach_policy_loss(big, torch.tensor([0.]), torch.ones(1, 3, dtype=torch.bool),
+                                  torch.tensor([0]), torch.tensor([1.]), logit_threshold=6.0)
+    assert stats['gate_frac'] == 0
+    loss.backward()
+    assert big.grad.abs().sum() == 0
+
+
+@pytest.mark.parametrize('fn', [ach_policy_loss, ppo_policy_loss])
+def test_policy_loss_solves_bandit(fn):
+    """3-armed bandit with rewards (0, 1, 0.5): the learned policy should put
+    most mass on arm 1 while ACH keeps its centered logits bounded."""
+    torch.manual_seed(0)
+    logits = torch.zeros(1, 3, requires_grad=True)
+    opt = torch.optim.SGD([logits], lr=0.05)
+    masks = torch.ones(256, 3, dtype=torch.bool)
+    rewards = torch.tensor([0., 1., 0.5])
+    for _ in range(400):
+        with torch.no_grad():
+            logp = logits.log_softmax(-1).expand(256, -1)
+            a = torch.distributions.Categorical(logits=logp).sample()
+            r = rewards[a]
+            adv = r - (logp.exp()[0] * rewards).sum()
+            old = logp.gather(-1, a[:, None]).squeeze(-1)
+        loss, _ = fn(logits.expand(256, -1), old, masks, a, adv)
+        opt.zero_grad(); loss.backward(); opt.step()
+    p = logits.softmax(-1)[0]
+    assert p[1] > 0.8, p
+    if fn is ach_policy_loss:
+        assert centered_logits(logits.detach(), masks[:1]).abs().max() < 6.0 + 1.0
+
+
+def test_entropy_and_kl():
+    obs, masks = random_batch()
+    logits = torch.randn(8, ACTION_SPACE)
+    assert entropy(logits, masks) > 0
+    assert kl_to_anchor(logits, logits, masks).abs() < 1e-5
+
+
+def test_stats():
+    s = summarize([25, 25, 25, 25])
+    assert abs(s['avg_rank'] - 2.5) < 1e-9
+    assert abs(stable_dan([0.25, 0.25, 0.25, 0.25]) - 8.0) < 1e-9
+    lo, hi = s['avg_rank_ci95']
+    assert lo < 2.5 < hi
+
+
+def test_league(tmp_path):
+    lg = League(str(tmp_path / 'l.json'), self_play_prob=0.0, max_snapshots=2, external={'mortal': '/x.pth'})
+    for i in range(4):
+        lg.add_snapshot(f's{i}', f'/s{i}.pth')
+    assert set(lg.members) == {'mortal', 's2', 's3'}
+    lg.record('mortal', 2.9, 100)
+    picks = [lg.pick() for _ in range(2000)]
+    assert picks.count('mortal') > picks.count('s2')
+    lg.save()
+    assert League(str(tmp_path / 'l.json')).members['mortal']['games'] == 100
+
+
+def _tiny_cfg(run_dir):
+    from hikari.train import load_config
+    cfg = load_config(None)
+    cfg.update(device='cpu', run_dir=str(run_dir), amp=False)
+    cfg['model'].update(dim=32, depth=1, heads=2)
+    cfg['critic'].update(dim=32, depth=1, heads=2)
+    cfg['selfplay'].update(seeds_per_iter=1, batch_size=64, snapshot_every=1, self_play_prob=0.0)
+    cfg['bc'].update(globs=[str(run_dir / 'games' / '*.json.gz')], batch_size=64, max_steps=3, num_workers=0, log_every=1)
+    return cfg
+
+
+def _fake_mortal_ckpt(file):
+    from model import Brain, DQN
+    brain, dqn = Brain(version=4, conv_channels=16, num_blocks=1), DQN(version=4)
+    torch.save({'mortal': brain.state_dict(), 'current_dqn': dqn.state_dict(),
+                'config': {'control': {'version': 4}, 'resnet': {'conv_channels': 16, 'num_blocks': 1}}}, file)
+
+
+def _fake_grp_ckpt(file):
+    from model import GRP
+    torch.save({'model': GRP(hidden_size=8, num_layers=1).state_dict()}, file)
+
+
+def test_end_to_end(tmp_path):
+    """Real libriichi games: self-play vs a Mortal checkpoint (league),
+    learning with GRP rewards, BC on the produced logs, duplicate evaluation."""
+    from hikari.train import run_selfplay, run_bc, evaluate, load_net
+    from libriichi.dataset import GameplayLoader
+    mortal_ckpt, grp_ckpt = str(tmp_path / 'mortal.pth'), str(tmp_path / 'grp.pth')
+    _fake_mortal_ckpt(mortal_ckpt)
+    _fake_grp_ckpt(grp_ckpt)
+    cfg = _tiny_cfg(tmp_path)
+    cfg['selfplay']['external_opponents'] = {'mortal': mortal_ckpt}
+    cfg['reward'] = {'grp_state_file': grp_ckpt, 'grp_network': {'hidden_size': 8, 'num_layers': 1}}
+
+    assert run_selfplay(cfg, iterations=1) == 1
+    assert os.path.exists(tmp_path / 'latest.pth')
+    files = glob.glob(str(tmp_path / 'games' / '*.json.gz'))
+    assert len(files) == 4
+
+    # belief labels from real oracle observations are consistent
+    loader = GameplayLoader(version=4, oracle=True, player_names=['trainee'], trust_seed=True)
+    game = loader.load_gz_log_files(files[:1])[0][0]
+    inv = torch.as_tensor(__import__('numpy').stack(game.take_invisible_obs()))
+    hand, tenpai, waits = belief_targets(inv)
+    concealed = hand.sum(-1)
+    assert ((concealed >= 1) & (concealed <= 14)).all()
+    assert (concealed % 3 == 1).all()  # 13, 10, 7, 4 or 1 tiles outside the opponent's own turn
+    assert ((waits.sum(-1) > 0) == (tenpai > 0)).all()
+
+    assert run_selfplay(cfg, iterations=1) == 2  # resume
+    assert run_bc(cfg) == 3
+    net, _ = load_net(str(tmp_path / 'latest.pth'))
+    s = evaluate(net, 'mortal', mortal_ckpt, 1, torch.device('cpu'), str(tmp_path / 'eval'))
+    assert s['games'] == 4
