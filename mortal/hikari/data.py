@@ -79,6 +79,8 @@ class LogDataset(IterableDataset):
         file_batch_size=10,
         shuffle_buffer=True,
         num_epochs=1,
+        skip_forced=False,
+        keep_prob=1.0,
     ):
         super().__init__()
         self.file_list = list(file_list)
@@ -89,6 +91,12 @@ class LogDataset(IterableDataset):
         self.file_batch_size = file_batch_size
         self.shuffle_buffer = shuffle_buffer
         self.num_epochs = num_epochs
+        # GPU time is the bottleneck of the learner: positions with a single
+        # legal action carry no policy gradient (e.g. tsumogiri after riichi),
+        # and neighbouring positions of one game are highly correlated, so a
+        # random subset loses little.
+        self.skip_forced = skip_forced
+        self.keep_prob = keep_prob
 
     def __iter__(self):
         files = self.file_list
@@ -105,7 +113,11 @@ class LogDataset(IterableDataset):
             files = list(files)
             random.shuffle(files)
             for start in range(0, len(files), self.file_batch_size):
-                buf = list(load_samples(loader, files[start:start + self.file_batch_size], self.reward_fn))
+                buf = [
+                    x for x in load_samples(loader, files[start:start + self.file_batch_size], self.reward_fn)
+                    if (not self.skip_forced or x[3].sum() > 1)
+                    and (self.keep_prob >= 1 or random.random() < self.keep_prob)
+                ]
                 if self.shuffle_buffer:
                     random.shuffle(buf)
                 yield from buf

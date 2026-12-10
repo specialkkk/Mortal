@@ -250,3 +250,15 @@ python -m hikari.train -c hikari/cloud/config.cloud.toml gauntlet --ckpt /root/d
     mortal:/root/data/hikari/models/Throne_v1.pth mortal:/root/data/hikari/models/Throne_v2.pth \
     mortal:/root/data/hikari/models/Lance_v3.pth
 ```
+
+### 4090 笔记本实测（i9-13900HX 32 线程，RTX 4090 Laptop 16GB，Windows，512×24 Mortal 模型）
+
+| 并行 arena 数 | 稳定吞吐（含训练） | 单独生成 400 半庄 |
+| --- | --- | --- |
+| 5 | 约 4,200 半庄/小时 | 169 秒 |
+| 4 | 4,541 | 191 秒 |
+| 1 | **4,862** | 157 秒 |
+
+CPU 只用了 25–30%，GPU 在生成和训练同时进行时达到 76–97%：**瓶颈是 GPU**，不是规则引擎。每轮训练约 30 万个局面、
+250–310 秒，生成和训练共用一张卡时生成慢一倍。据此做了调整：`gen_threads = 'auto'` 改为每张 GPU 一个 arena；
+学习端跳过只有一个合法动作的局面（`skip_forced`），并且每轮随机取一半局面（`train_fraction = 0.5`）；打开 cuDNN benchmark。

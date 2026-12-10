@@ -242,6 +242,13 @@ def test_end_to_end(tmp_path):
     assert (concealed % 3 == 1).all()  # 13, 10, 7, 4 or 1 tiles outside the opponent's own turn
     assert ((waits.sum(-1) > 0) <= (tenpai > 0)).all()  # waits only for tenpai opponents
 
+    # learner-side filtering: forced positions dropped, random subset
+    from hikari.data import LogDataset
+    n_all = sum(1 for _ in LogDataset(files, trust_seed=True))
+    n_unforced = sum(1 for _ in LogDataset(files, trust_seed=True, skip_forced=True))
+    n_half = sum(1 for _ in LogDataset(files, trust_seed=True, keep_prob=0.5))
+    assert n_unforced < n_all and 0.3 * n_all < n_half < 0.7 * n_all
+
     # the sp cache must not change any feature
     import numpy as np
     from libriichi import sp_cache

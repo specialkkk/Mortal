@@ -223,6 +223,8 @@ def make_loader(cfg_section, files, cfg, reward_fn, player_names, trust_seed):
         trust_seed=trust_seed,
         file_batch_size=cfg_section.get('file_batch_size', 10),
         num_epochs=cfg_section.get('epochs', 1),
+        skip_forced=cfg_section.get('skip_forced', False),
+        keep_prob=cfg_section.get('train_fraction', 1.0),
     )
     return DataLoader(ds, batch_size=cfg_section['batch_size'], num_workers=cfg_section.get('num_workers', 0),
                       pin_memory=torch.cuda.is_available(), drop_last=True)
@@ -497,6 +499,8 @@ def run_selfplay(cfg, iterations=None):
     end_it = it + iterations if iterations else math.inf
 
     sp_cache = configure_sp_cache(c.get('sp_cache_entries', 1_000_000)) if c.get('sp_cache', True) else None
+    if device.type == 'cuda':
+        torch.backends.cudnn.benchmark = True   # fastest conv kernels for the ResNet actor/learner
     pipeline = c.get('pipeline', True)
     eng_kw = dict(temperature=temperature, enable_amp=amp,
                   compile=c.get('compile_inference', False), batch_buckets=c.get('batch_buckets', False))
@@ -543,13 +547,12 @@ def run_selfplay(cfg, iterations=None):
         return gen_pool.submit(job)
 
     gen_threads = c.get('gen_threads', 'auto')
-    if gen_threads == 'auto' and len(actor_devices) > 1:
-        gen_threads = 2 * len(actor_devices)
-    elif gen_threads == 'auto':
-        # Rust (rayon) already spreads game simulation and feature encoding
-        # over every core; a few concurrent arenas keep the GPU busy while
-        # the others are on the CPU.
-        gen_threads = max(2, min(8, (os.cpu_count() or 4) // 6))
+    if gen_threads == 'auto':
+        # One arena per actor GPU: Rust (rayon) already spreads simulation and
+        # feature encoding over every CPU core, and on an RTX 4090 laptop more
+        # arenas per GPU measured slower (1: 4,862/h, 4: 4,541/h, 5: ~4,200/h)
+        # because they only compete for the same GPU.
+        gen_threads = len(actor_devices)
     log.info(f'cpu cores: {os.cpu_count()}, rayon threads: {os.environ.get("RAYON_NUM_THREADS", "all")}, '
              f'arenas in parallel: {gen_threads}, actor devices: {[str(d) for d in actor_devices]}, pipeline: {pipeline}, sp cache: {sp_cache is not None}')
     pending = submit_generation(it)
