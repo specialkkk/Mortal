@@ -175,3 +175,7 @@ worlds = 16
 top_k = 3
 discards = 'danger'
 belief = 'uniform'             # switch to 'model' once the belief heads are trained (after bc / selfplay)
+
+[schedule]
+quiet_hours = [0, 4]           # local time: lighter load from 00:00 to 04:00
+quiet_duty = 0.5               # busy ~50% of the time during quiet hours
