@@ -949,7 +949,12 @@ def run_selfplay(cfg, iterations=None):
         # entropy anneal, all of it in offence).
         ent_target = entropy_target_at(lw, it)
         if ent_target is not None and meter.n:
-            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (ent_target - metrics['entropy']))
+            # two-sided controller: with entropy_weight_min < 0 the weight can
+            # turn into an entropy *penalty* when ACH's logit gate (which only
+            # lets the top logits fall) keeps spreading the policy past the target
+            ent_w = min(max(lw.get('entropy_weight_min', 0.0),
+                            ent_w + lw.get('entropy_beta', 1e-4) * (ent_target - metrics['entropy'])),
+                        lw.get('entropy_weight_max', math.inf))
             record['entropy_target'] = ent_target
         record['entropy_weight'] = ent_w
 
@@ -969,7 +974,10 @@ def run_selfplay(cfg, iterations=None):
                 lr /= 2
             elif kl > 2 * kl_target:
                 lr /= 1.5
-            elif kl < kl_target / 2:
+            elif kl < kl_target / 2 and not (ent_target is not None and meter.n
+                                              and metrics['entropy'] > 1.2 * ent_target):
+                # do not speed up a policy that is already spreading past
+                # the entropy target
                 lr *= 1.5
             lr = min(max(lr, c.get('min_lr', 1e-7)), c.get('max_lr', 1e-4))
             set_lr(opt, lr)

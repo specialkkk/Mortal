@@ -81,7 +81,9 @@ logit_threshold = 10.0         # warm-started Mortal logits (Q/T) sit above 6 fo
 max_is_weight = 10.0           # cap 1/pi_old: noisy positive advantages on rare actions otherwise dominate
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
-entropy_beta = 5e-4
+entropy_beta = 5e-3            # laptop run: entropy 0.26 -> 0.41 over 4 iterations past the 0.25 target with beta 5e-4
+entropy_weight_min = -0.02     # two-sided: allow an entropy penalty to hold the target
+entropy_weight_max = 0.02
 anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
 anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
 value_weight = 0.5
