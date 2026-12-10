@@ -175,3 +175,7 @@ worlds = 16
 top_k = 3
 discards = 'danger'
 belief = 'uniform'             # switch to 'model' once the belief heads are trained (after bc / selfplay)
+# after hikari.belief_train (see hikari/BELIEF.md), point --ckpt at its output and use:
+# belief = 'model'
+# max_depth = 16               # cut rollouts after 16 steps ...
+# cutoff = 'critic'            # ... and score them with the oracle critic (or 'value')
