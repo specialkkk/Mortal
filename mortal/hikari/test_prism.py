@@ -209,3 +209,22 @@ def test_loop_one_iteration(tmp_path):
     # resume
     prism_main(args[:8] + ['2'] + args[9:])
     assert json.load(open(run / 'loop.json'))['iteration'] == 2
+
+
+def test_loop_promotion_uses_shared_rule(tmp_path):
+    """prism loop with an eval opponent: the starting weights are played on
+    the panel first (the bar to clear), then the shared gate + veto decide."""
+    _tiny_ckpt(tmp_path / 'tiny.pth')
+    run = tmp_path / 'run'
+    opp = 'hikari:' + str(tmp_path / 'tiny.pth')
+    prism_main(['loop', '--ckpt', str(tmp_path / 'tiny.pth'), '--device', 'cpu', '--out', str(run), '--iterations', '1',
+                '--games', '1', '--rollouts', '2', '--top-k', '2', '--max-depth', '4', '--trigger', '0.5',
+                '--discards', 'all', '--eval-opponent', opp, '--eval-seeds', '2', '--eval-every', '1',
+                '--eval-extra', 'veto=' + opp])
+    assert os.path.exists(run / 'best_groups.json')
+    assert len(json.load(open(run / 'best_groups.json'))) == 2
+    rec = [json.loads(l) for l in open(run / 'metrics.jsonl')]
+    ev = rec[0]['eval']
+    assert ev['decision'] in ('promote', 'drop') or ev['decision'].startswith('vetoed')
+    assert 'verdict' in ev and 'groups' not in ev
+    assert os.path.exists(run / 'best.pth') == (ev['decision'] == 'promote')

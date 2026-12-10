@@ -6,7 +6,7 @@
 # and runs the test suite. RTX 50-series (Blackwell) needs CUDA >= 12.8 wheels.
 set -euo pipefail
 WORK=${1:-/root/data/hikari}
-BRANCH=${HIKARI_BRANCH:-claude/project-thread-f0owjx}
+BRANCH=${HIKARI_BRANCH:-claude/project-thread-7t4b3j}   # integrated branch (PR #1-#4)
 CUDA_WHL=${CUDA_WHL:-cu128}
 mkdir -p "$WORK" && cd "$WORK"
 
@@ -48,7 +48,7 @@ import torch, os
 print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), 'gpus', torch.cuda.device_count(),
       [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())], 'cpus', os.cpu_count())
 PY
-python -m pytest hikari/test_hikari.py -q -k "not end_to_end"
+python -m pytest hikari/test_hikari.py hikari/test_duplicate.py hikari/test_integration.py -q -k "not end_to_end"
 echo "ready: cd $WORK/Mortal/mortal && source $WORK/venv/bin/activate"
 echo "put checkpoints in $WORK/models (paths in hikari/cloud/config.cloud.toml assume /root/data/hikari) and run e.g.:"
-echo "  python -m hikari.train -c hikari/cloud/config.cloud.toml selfplay"
+echo "  python -m hikari -c hikari/cloud/config.cloud.toml selfplay      (full runbook: hikari/README.md section 0)"

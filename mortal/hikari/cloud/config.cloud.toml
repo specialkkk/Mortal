@@ -134,8 +134,39 @@ Lance_v3 = '/root/data/hikari/models/Lance_v3.pth'
 [eval]
 every = 10
 opponent = 'mortal:/root/data/hikari/models/zeus.pth'   # your strongest model
-seeds = 1000                   # 4,000 duplicate hanchans; best.pth follows the best result
-extra_seeds = 250              # also checked every eval; promotion blocked if significantly weaker vs any
+seeds = 1000                   # 4,000 duplicate hanchans on the same fixed walls every time
+# Unified promotion rule (README section 0): best.pth moves only if BOTH
+#  1) the sequential paired gate vs the current best passes: 250 walls at a
+#     time on the same walls, stop once the candidate trails by futility_z
+#     standard errors; after the full panel it must lead by promote_z SE
+#     in Tenhou placement points; and
+#  2) the candidate is not significantly weaker than any extra opponent
+#     (anti-overfitting to zeus; only checked when step 1 says promote).
+chunk_seeds = 250
+futility_z = 2.0
+promote_z = 1.0
+min_walls = 250
+pts = [90, 45, 0, -135]        # Tenhou Houou placement points: what stable dan measures
+extra_seeds = 250              # 1,000 hanchans per extra opponent
 [eval.extra_opponents]
 Throne_v2 = 'mortal:/root/data/hikari/models/Throne_v2.pth'
 Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out
+
+# Read by `python -m hikari -c <this file> prism ...` (any flag of hikari.prism;
+# top_k = 3 is --top-k 3). --ckpt defaults to <run_dir>/best.pth, --grp to
+# [reward].grp_state_file, and `prism loop` promotes with the [eval] rule above.
+[prism]
+rollouts = 8
+top_k = 3
+discards = 'danger'            # riichi / calls always; discards only when an opponent is in riichi
+tau = 0.5                      # GRP placement utility [6, 3, 0, -9] = Tenhou points / 15
+lr = 1e-5
+anchor_kl = 0.1
+games = 64
+
+# Read by `python -m hikari -c <this file> search-eval ...`.
+[search]
+worlds = 16
+top_k = 3
+discards = 'danger'
+belief = 'uniform'             # switch to 'model' once the belief heads are trained (after bc / selfplay)

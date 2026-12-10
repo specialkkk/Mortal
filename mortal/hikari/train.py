@@ -30,6 +30,8 @@ from .losses import POLICY_LOSSES, belief_loss, entropy, kl_to_anchor
 from .model import (HikariNet, OracleCritic, MortalEnsemble, belief_targets, init_from_mortal,
                     mortal_net_config, parameter_count)
 from .stats import format_summary, summarize
+from .duplicate import (TENHOU_PTS, EvalLogs, Gate, diag_rates, format_eval, group_summary, read_eval_logs,
+                        sequential_eval)
 
 log = logging.getLogger('hikari')
 
@@ -371,10 +373,26 @@ def configure_sp_cache(capacity):
     return sp_cache
 
 
-def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
+# Two disjoint sets of evaluation walls, both never used for training:
+# * PANEL_KEY: the fixed promotion panel. Every in-training evaluation plays
+#   the same walls so candidate and current best are compared pairwise.
+# * HELDOUT_KEY: final acceptance (eval / gauntlet / compare). best.pth was
+#   *selected* on the panel, so re-testing it there would inherit the
+#   selection bias (winner's curse); acceptance uses walls it never saw.
+PANEL_KEY = 0x4B1C
+HELDOUT_KEY = 0x6A0E
+
+
+def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=PANEL_KEY, seed_start=100000, pts=None,
+             with_logs=True):
     """1 trainee vs 3 opponents, duplicate seating (each wall played 4 times,
     trainee in every seat), greedy play on both sides. ``net`` may also be a
-    ``kind:path`` spec string."""
+    ``kind:path`` spec string.
+
+    Besides the rank summary the result carries duplicate-aware statistics
+    read back from the logs (``duplicate.py``): placement points per hanchan
+    with a CI over walls, per-wall scores in ``groups`` (for paired
+    comparisons on the same walls) and win / deal-in / riichi / call rates."""
     from libriichi.arena import OneVsThree
     if isinstance(net, str):
         kind, p = net.split(':', 1)
@@ -385,8 +403,94 @@ def evaluate(net, opp_kind, opp_path, seeds, device, log_dir, seed_key=0x4B1C):
     if path.isdir(log_dir):
         shutil.rmtree(log_dir)
     env = OneVsThree(disable_progress_bar=True, log_dir=log_dir)
-    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(100000, seed_key), seed_count=seeds)
-    return summarize(rankings)
+    rankings = env.py_vs_py(challenger=chal, champion=opp, seed_start=(seed_start, seed_key), seed_count=seeds)
+    out = summarize(rankings)
+    if with_logs:
+        logs = read_eval_logs(glob.glob(path.join(log_dir, '*.json.gz')), 'hikari', pts or TENHOU_PTS)
+        out.update(group_summary(logs.groups))
+        out['diag'] = diag_rates(logs.diag)
+        out['groups'] = logs.groups
+        out['rank_counts'] = logs.rank_counts
+        out['diag_counts'] = logs.diag
+    return out
+
+
+def gated_eval(net, opp_spec, ev, device, log_dir, reference_groups=None, seed_key=PANEL_KEY):
+    """Evaluate in chunks of walls on the fixed evaluation panel and stop
+    early once the candidate is clearly worse than the reference (current
+    best) on the same walls. See ``duplicate.Gate``."""
+    kind, p = opp_spec.split(':', 1)
+    total = ev.get('seeds', 250)
+    chunk = ev.get('chunk_seeds', total) if ev.get('gate', True) else total
+    pts = ev.get('pts') or TENHOU_PTS
+    gate = Gate(futility_z=ev.get('futility_z', 2.0), promote_z=ev.get('promote_z', 1.0),
+                min_walls=ev.get('min_walls', 200), early_promote_z=ev.get('early_promote_z', 0.0))
+
+    def play_chunk(start, count):
+        s = evaluate(net, kind, p, count, device, path.join(log_dir, f'{start:06d}'),
+                     seed_key=seed_key, seed_start=100000 + start, pts=pts)
+        return EvalLogs(s['groups'], s['rank_counts'], s['diag_counts'])
+
+    logs, decision, cmp = sequential_eval(play_chunk, total, chunk, reference_groups or None, gate)
+    s = summarize(logs.rank_counts)
+    s.update(group_summary(logs.groups))
+    s['diag'] = diag_rates(logs.diag)
+    s['groups'] = logs.groups
+    s['rank_counts'] = logs.rank_counts
+    s['diag_counts'] = logs.diag
+    s['decision'] = decision
+    s['stopped_early'] = len(logs.groups) < total
+    if cmp is not None:
+        s['vs_best'] = cmp
+    return s
+
+
+def promotion_eval(net, ev, device, log_dir, best_groups):
+    """The single promotion rule shared by ``selfplay`` and ``prism loop``.
+
+    1. Sequential paired gate (PR #4, ``duplicate.Gate``): the candidate plays
+       the fixed panel vs ``ev['opponent']`` chunk by chunk and is compared
+       wall by wall with the current best; it is dropped as soon as it trails
+       by ``futility_z`` SE and needs a lead of ``promote_z`` SE in placement
+       points after the full panel.
+    2. Anti-overfitting veto (PR #1): only if step 1 says promote, play every
+       ``ev['extra_opponents']`` model; a candidate that is significantly
+       weaker than any of them is not promoted, however good it is vs zeus.
+
+    Returns (summary, promote, extras)."""
+    s = gated_eval(net, ev['opponent'], ev, device, path.join(log_dir, 'eval_games'), reference_groups=best_groups)
+    s['verdict'] = verdict(s)
+    extras = {}
+    promote = s['decision'] == 'promote'
+    if promote:
+        for name, spec in (ev.get('extra_opponents') or {}).items():
+            k2, p2 = spec.split(':', 1)
+            s2 = evaluate(net, k2, p2, ev.get('extra_seeds', 250), device, path.join(log_dir, f'eval_games_{name}'),
+                          pts=ev.get('pts'))
+            s2['verdict'] = verdict(s2)
+            extras[name] = public(s2)
+            log.info(f'veto check vs {name}: {format_summary(s2)} -> {s2["verdict"]}')
+            if s2['verdict'] == 'WEAKER (significant)':
+                promote = False
+                s['decision'] = f'vetoed ({name})'
+    return s, promote, extras
+
+
+def reference_groups_for(best_ckpt, ev, device, log_dir):
+    """Per-wall panel results of the current best checkpoint, for runs whose
+    best.pth predates the paired gate (no best_groups.json): play the panel
+    once with it instead of comparing against a single noisy number."""
+    if not path.exists(best_ckpt):
+        return None
+    log.info(f'no per-wall data for {best_ckpt}; playing the panel once to use it as the reference')
+    s = gated_eval(load_net(best_ckpt, device)[0], ev['opponent'], dict(ev, gate=False), device,
+                   path.join(log_dir, 'eval_games_best'))
+    return s['groups']
+
+
+def public(summary):
+    """Summary without the bulky per-wall data, for logs and metrics."""
+    return {k: v for k, v in summary.items() if k not in ('groups', 'diag_counts')}
 
 
 def verdict(s):
@@ -410,10 +514,10 @@ def gauntlet(cfg, ckpt, opponents, seeds, log_dir):
     results = {}
     for spec in opponents:
         kind, p = spec.split(':', 1)
-        s = evaluate(net, kind, p, seeds, device, path.join(log_dir, path.basename(p)))
+        s = evaluate(net, kind, p, seeds, device, path.join(log_dir, path.basename(p)), seed_key=HELDOUT_KEY)
         s['verdict'] = verdict(s)
-        results[spec] = s
-        print(f'{path.basename(p):<20} {format_summary(s)} -> {s["verdict"]}')
+        results[spec] = public(s)
+        print(f'{path.basename(p):<20} {format_summary(s)} {format_eval(s)} -> {s["verdict"]}')
     ref = results[opponents[0]]['verdict']
     passed = ref == 'STRONGER (significant)' and all(
         r['verdict'] != 'WEAKER (significant)' for r in results.values())
@@ -444,6 +548,26 @@ def league_eval(cfg, specs, seeds, log_dir):
     return table
 
 
+def compare(cfg, a, b, opponent, seeds, chunk, log_dir):
+    """Is ``a`` stronger than ``b``? Both play 1v3 against ``opponent`` on the
+    same walls; ``b`` plays the full panel, ``a`` stops as soon as the paired
+    difference is clear (either way) after 200 walls."""
+    device = torch.device(cfg['device'])
+    load = lambda spec: spec if spec.startswith(('mortal:', 'hikari:')) else load_net(spec, device)[0]
+    ev = {'seeds': seeds, 'chunk_seeds': chunk, 'gate': True, 'futility_z': 2.0, 'promote_z': 2.0,
+          'early_promote_z': 2.5, 'min_walls': min(200, seeds)}
+    sb = gated_eval(load(b), opponent, dict(ev, gate=False), device, path.join(log_dir, 'b'), seed_key=HELDOUT_KEY)
+    sa = gated_eval(load(a), opponent, ev, device, path.join(log_dir, 'a'), reference_groups=sb['groups'],
+                    seed_key=HELDOUT_KEY)
+    print('B:', format_summary(sb), format_eval(sb))
+    print('A:', format_summary(sa), format_eval(sa))
+    c = sa['vs_best']
+    verdict = 'A stronger' if c['z'] >= 2 else 'B stronger' if c['z'] <= -2 else 'no clear difference'
+    print(f"A - B = {c['diff']:+.2f} pt/hanchan ± {1.96 * c['se']:.2f} (95%) over {c['walls']} shared walls, "
+          f"z={c['z']:+.2f}: {verdict}")
+    return sa, sb
+
+
 def gen_teacher_games(cfg, teacher, seeds, out_dir, seed_key=0x7EAC):
     """Fast path: let an existing strong model (e.g. a Mortal checkpoint) play
     all four seats and dump the logs. ``bc`` on these logs (with
@@ -464,6 +588,22 @@ def gen_teacher_games(cfg, teacher, seeds, out_dir, seed_key=0x7EAC):
     rankings = env.py_vs_py(challenger=a, champion=b, seed_start=(0, seed_key), seed_count=seeds)
     log.info(f'teacher games written to {out_dir}: {sum(rankings)} hanchans')
     return rankings
+
+
+def entropy_target_at(lw, it):
+    """Entropy target for iteration ``it`` (None: fixed entropy weight).
+    With ``entropy_anneal_start`` set, the target moves linearly from
+    ``entropy_target`` to ``entropy_target_final`` over
+    ``entropy_anneal_iters`` iterations."""
+    target = lw.get('entropy_target')
+    if not target:
+        return None
+    start = lw.get('entropy_anneal_start')
+    if start is None or it < start:
+        return target
+    final = lw.get('entropy_target_final', target / 4)
+    frac = min(1.0, (it - start) / max(lw.get('entropy_anneal_iters', 50), 1))
+    return target + frac * (final - target)
 
 
 def run_selfplay(cfg, iterations=None):
@@ -490,6 +630,8 @@ def run_selfplay(cfg, iterations=None):
     seed_key = secrets.randbits(63)
     best_file = path.join(run_dir, 'best.json')
     best = json.load(open(best_file)) if path.exists(best_file) else {'avg_rank': math.inf}
+    best_groups_file = path.join(run_dir, 'best_groups.json')
+    best_groups = json.load(open(best_groups_file)) if path.exists(best_groups_file) else None
     if path.exists(latest):
         state = torch.load(latest, weights_only=True, map_location=device)
         net.load_state_dict(state['net']); critic.load_state_dict(state['critic'])
@@ -695,8 +837,13 @@ def run_selfplay(cfg, iterations=None):
         log.info(f'iter {it} vs {opp_name or "self"}: batches={meter.n} ' + ' '.join(f'{k}={v:.4f}' for k, v in metrics.items()))
 
         # Suphx-style adaptive entropy bonus: alpha += beta * (H_target - H)
-        if lw.get('entropy_target') and meter.n:
-            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (lw['entropy_target'] - metrics['entropy']))
+        # The target itself can be annealed towards the end of training
+        # (hongdp/LLM_Mahjong exp102: +0.68 +- 0.28 pp from an end-of-training
+        # entropy anneal, all of it in offence).
+        ent_target = entropy_target_at(lw, it)
+        if ent_target is not None and meter.n:
+            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (ent_target - metrics['entropy']))
+            record['entropy_target'] = ent_target
         record['entropy_weight'] = ent_w
 
         # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
@@ -722,29 +869,25 @@ def run_selfplay(cfg, iterations=None):
         league.save()
         ev = cfg.get('eval', {})
         if ev.get('every') and it % ev['every'] == 0 and ev.get('opponent'):
-            kind, p = ev['opponent'].split(':', 1)
-            s = evaluate(play_net(), kind, p, ev.get('seeds', 250), device, path.join(run_dir, 'eval_games'))
-            s['verdict'] = verdict(s)
-            record['eval'] = s
-            log.info(f'eval iter {it}: {format_summary(s)} -> {s["verdict"]}')
-            # anti-overfitting: also check models the reference is not, and
-            # refuse to promote a candidate that got significantly worse
-            # against any of them while improving against the reference
-            extra_ok = True
-            for name, spec in ev.get('extra_opponents', {}).items():
-                k2, p2 = spec.split(':', 1)
-                s2 = evaluate(play_net(), k2, p2, ev.get('extra_seeds', 250), device,
-                              path.join(run_dir, f'eval_games_{name}'))
-                s2['verdict'] = verdict(s2)
-                record.setdefault('eval_extra', {})[name] = s2
-                log.info(f'eval iter {it} vs {name}: {format_summary(s2)} -> {s2["verdict"]}')
-                extra_ok &= s2['verdict'] != 'WEAKER (significant)'
-            if s['avg_rank'] < best['avg_rank'] and extra_ok:
-                best = {'avg_rank': s['avg_rank'], 'iteration': it, 'eval': s}
+            # One promotion rule (see promotion_eval): paired sequential gate
+            # vs the current best on the fixed panel, then the veto check
+            # against the extra (held-out) opponents.
+            if best_groups is None:
+                best_groups = reference_groups_for(path.join(run_dir, 'best.pth'), ev, device, run_dir)
+            s, promote, extras = promotion_eval(play_net(), ev, device, run_dir, best_groups)
+            record['eval'] = public(s)
+            if extras:
+                record['eval_extra'] = extras
+            log.info(f'eval iter {it}: {format_summary(s)} {format_eval(s)} -> {s["verdict"]}; {s["decision"]}')
+            if promote:
+                best = {'avg_rank': s['avg_rank'], 'avg_pt': s['avg_pt'], 'iteration': it, 'eval': public(s)}
+                best_groups = s['groups']
                 save_ckpt(path.join(run_dir, 'best.pth'), play_net(), critic, iteration=it)
                 with open(best_file, 'w') as f:
                     json.dump(best, f, indent=2)
-                log.info(f'new best at iteration {it}: avg rank {s["avg_rank"]:.4f}')
+                with open(best_groups_file, 'w') as f:
+                    json.dump(best_groups, f)
+                log.info(f'new best at iteration {it}: {s["avg_pt"]:+.2f} pt/hanchan, avg rank {s["avg_rank"]:.4f}')
         write_metrics(run_dir, record)
     gen_pool.shutdown(wait=True)
     return it
@@ -813,6 +956,15 @@ def main(argv=None):
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
     ev.add_argument('--seeds', type=int, default=250, help='each seed = 4 hanchan')
     ev.add_argument('--log-dir', default='eval_games')
+    ev.add_argument('--panel', action='store_true',
+                    help='play the promotion panel walls instead of the held-out acceptance walls')
+    cp = sub.add_parser('compare', help='paired comparison of two models on the same walls')
+    cp.add_argument('--a', required=True, help='hikari checkpoint, or mortal:/path')
+    cp.add_argument('--b', required=True, help='hikari checkpoint, or mortal:/path')
+    cp.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path, plays the other 3 seats')
+    cp.add_argument('--seeds', type=int, default=1000, help='walls (x4 hanchan) at most per model')
+    cp.add_argument('--chunk', type=int, default=250, help='walls per step of the sequential test')
+    cp.add_argument('--log-dir', default='compare_games')
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     if args.cmd == 'bc':
@@ -828,14 +980,18 @@ def main(argv=None):
         gen_teacher_games(cfg, args.teacher, args.seeds, args.out)
     elif args.cmd == 'selfplay':
         run_selfplay(cfg, args.iterations)
+    elif args.cmd == 'compare':
+        compare(cfg, args.a, args.b, args.opponent, args.seeds, args.chunk, args.log_dir)
     else:
         device = torch.device(cfg['device'])
         net = args.ckpt if args.ckpt.startswith('mortal:') else load_net(args.ckpt, device)[0]
         kind, p = args.opponent.split(':', 1)
-        s = evaluate(net, kind, p, args.seeds, device, args.log_dir)
+        s = evaluate(net, kind, p, args.seeds, device, args.log_dir,
+                     seed_key=PANEL_KEY if args.panel else HELDOUT_KEY)
         s['verdict'] = verdict(s)
         print(format_summary(s), '->', s['verdict'])
-        print(json.dumps(s))
+        print(format_eval(s))
+        print(json.dumps(public(s)))
 
 
 if __name__ == '__main__':

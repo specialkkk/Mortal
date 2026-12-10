@@ -8,6 +8,106 @@ Hikari 建在 Mortal 的 `libriichi`（Rust 对局引擎、特征编码、牌谱
 > 强的模型。真正达到天凤 10 段以上需要大规模算力（见下文估算）和长时间评估，本仓库里的测试只在 CPU
 > 上用极小模型验证了整个流程是通的。
 
+## 0. 端到端运行手册（整合版：PR #1–#4）
+
+这个分支把四部分合在一起：**PR #1** 训练主干（BC → ACH 自对弈、小网络打牌大网络学习、云端配置、对 zeus 的判定和防过拟合），
+**PR #2** 推理时搜索（`search.py`、`search_eval.py`，见 [SEARCH.md](SEARCH.md)），
+**PR #3** 反事实 rollout 标签 + 专家迭代 Prism（`prism.py`，见 [PRISM.md](PRISM.md)），
+**PR #4** 按牌山配对评估、序贯晋级门控、熵退火、`compare`（`duplicate.py`，见第 13 节）。
+
+### 统一入口和配置
+
+所有命令都从 `mortal` 目录用同一个入口、同一个配置文件运行（旧的 `python -m hikari.train / hikari.prism / hikari.search_eval` 仍可用）：
+
+```bash
+python -m hikari -c CONFIG <命令> [参数]
+#   bc | selfplay | train-grp | gen-teacher | eval | compare | gauntlet | league-eval   (训练与评估)
+#   prism label | prism train | prism loop                                          (Prism)
+#   search-eval                                                                     (搜索 A/B)
+```
+
+`CONFIG` 笔记本用 `hikari/config.4090.toml`，云端用 `hikari/cloud/config.cloud.toml`。`prism` 和 `search-eval`
+从配置里取默认值：`device`、`--grp`（`[reward].grp_state_file`）、`--ckpt`（`<run_dir>/best.pth`）、`[prism]` / `[search]` 段里的参数，
+`prism loop` 的晋级直接用 `[eval]` 段。命令行参数总是优先。
+
+### 唯一的晋级规则（self-play 和 Prism 共用，`train.promotion_eval`）
+
+`best.pth` 只有同时满足两条才会更新：
+
+1. **配对序贯门控**（PR #4）：候选在固定的 1,000 个评估牌山上 1 对 3 zeus，每 250 个牌山和当前 best 逐牌山比较天凤点数；
+   落后 2 个标准误就提前停；打满后领先至少 1 个标准误才算通过。
+2. **防过拟合否决**（PR #1）：只有第 1 条通过时才去打 `[eval.extra_opponents]`（Throne_v2 和留出的 Aegis_v2，各 1,000 个半庄）；
+   对任何一个显著变弱就不晋级（日志里写 `vetoed (名字)`）。
+
+最终验收（`eval`、`gauntlet`、`compare`）用**另一组牌山**（`HELDOUT_KEY`），和晋级用的牌山不重叠。
+
+### 笔记本（Windows，RTX 4090 Laptop）
+
+```bat
+:: 0) 准备：模型放在 D:\majhongai\models\（zeus / Throne_v1 / Throne_v2 / Aegis_v2 / Lance_v3）
+::    用新目录，不要动正在训练的旧目录
+git clone -b claude/project-thread-7t4b3j https://github.com/specialkkk/Mortal D:\majhongai\Mortal-int
+cd D:\majhongai\Mortal-int
+cargo build -p libriichi --lib --release
+copy target\release\riichi.dll mortal\libriichi.pyd
+cd mortal
+python -m pytest hikari -q -k "not end_to_end"          :: 全部单元测试，CPU 约 5 分钟
+
+:: 1) 选基础模型（约半天），按结果改 [init].mortal 和 [teachers]
+python -m hikari -c hikari/config.4090.toml league-eval --seeds 250 mortal:D:/majhongai/models/zeus.pth mortal:D:/majhongai/models/Throne_v2.pth mortal:D:/majhongai/models/Throne_v1.pth mortal:D:/majhongai/models/Aegis_v2.pth mortal:D:/majhongai/models/Lance_v3.pth
+:: 2) 老师对局 + GRP + 蒸馏（1-2 天）
+python -m hikari -c hikari/config.4090.toml gen-teacher --teacher ensemble --seeds 5000 --out runs/teacher_games
+python -m hikari -c hikari/config.4090.toml train-grp runs/teacher_games/*.json.gz --out runs/hikari_4090/grp.pth
+python -m hikari -c hikari/config.4090.toml bc
+:: 3) ACH 自对弈，随时 Ctrl+C，重跑即续；每 10 轮按上面的规则评估和晋级
+python -m hikari -c hikari/config.4090.toml selfplay
+:: 4) 从 best.pth 出发用 Prism 精修关键决策（立直 / 副露 / 押引），必须先赢过出发点才会写 runs/prism/best.pth
+python -m hikari -c hikari/config.4090.toml prism loop --out runs/prism --eval-every 5
+:: 5) 验收：留出牌山，对 zeus 显著更强且对其它模型都不显著更弱
+python -m hikari -c hikari/config.4090.toml compare --a runs/prism/best.pth --b runs/hikari_4090/best.pth --opponent mortal:D:/majhongai/models/zeus.pth
+python -m hikari -c hikari/config.4090.toml gauntlet --ckpt runs/prism/best.pth --seeds 12500 mortal:D:/majhongai/models/zeus.pth mortal:D:/majhongai/models/Aegis_v2.pth mortal:D:/majhongai/models/Throne_v1.pth mortal:D:/majhongai/models/Throne_v2.pth mortal:D:/majhongai/models/Lance_v3.pth
+:: 6) （可选）实战时加搜索的收益，同一牌山配对 A/B
+python -m hikari -c hikari/config.4090.toml search-eval --seeds 50 --belief model
+```
+
+第 5 步的 `compare` 判断 Prism 是否比自对弈的 best 更强，用更强的那个跑 `gauntlet`。
+
+### 云端（Linux，1–N 张 GPU）
+
+```bash
+# 新目录，不影响正在跑的旧训练；模型仍放在 /root/data/hikari/models/
+curl -O https://raw.githubusercontent.com/specialkkk/Mortal/claude/project-thread-7t4b3j/mortal/hikari/cloud/setup.sh
+HIKARI_CN=1 bash setup.sh /root/data/hikari-int     # setup.sh 默认拉这个整合分支，编译 libriichi 并跑测试
+cd /root/data/hikari-int/Mortal/mortal && source ../../venv/bin/activate
+C=hikari/cloud/config.cloud.toml; M=/root/data/hikari/models
+python -m hikari -c $C league-eval --seeds 250 mortal:$M/zeus.pth mortal:$M/Throne_v2.pth mortal:$M/Throne_v1.pth mortal:$M/Aegis_v2.pth mortal:$M/Lance_v3.pth
+python -m hikari -c $C gen-teacher --teacher ensemble --seeds 5000 --out /root/data/hikari/runs/teacher_games
+python -m hikari -c $C train-grp /root/data/hikari/runs/teacher_games/*.json.gz --out /root/data/hikari/runs/hikari/grp.pth
+python -m hikari -c $C bc
+nohup python -m hikari -c $C selfplay > selfplay.log 2>&1 &
+python -m hikari -c $C prism loop --out /root/data/hikari/runs/prism --eval-every 5
+python -m hikari -c $C gauntlet --ckpt /root/data/hikari/runs/hikari/best.pth --seeds 12500 \
+    mortal:$M/zeus.pth mortal:$M/Aegis_v2.pth mortal:$M/Throne_v1.pth mortal:$M/Throne_v2.pth mortal:$M/Lance_v3.pth
+```
+
+### 从 PR #1 的旧训练接着跑
+
+旧的 `run_dir`（`latest.pth`、`best.pth`、`best.json`）可以直接续：**先停掉旧进程**，再用本分支在同一个 `run_dir` 上运行 `selfplay`。
+旧的 `best.json` 只有一个平均名次，没有逐牌山数据；第一次评估前会先让旧的 `best.pth` 打一遍评估牌山，
+拿它的逐牌山结果当比较基准（多花一次评估的时间），之后就是正常的配对门控。两个进程不要同时写同一个 `run_dir`。
+
+### 合并时发现的设计冲突和取舍
+
+| 冲突 | 各 PR 的做法 | 整合后 | 理由 |
+| --- | --- | --- | --- |
+| 晋级规则（共三套） | PR #1：平均名次比历史最好低，且对额外对手不显著变弱；PR #4：同一牌山配对、序贯门控、领先 `promote_z` 个标准误；PR #3 `prism loop`：平均名次比历史最好低 | 门控 **和** 否决都要过，self-play 和 Prism 用同一个函数 | 「比历史最好低」会系统性选中运气最好的一次（第 13 节模拟：真实差距为 0 时 48% 被晋级，门控下 14%）；否决条件防的是另一件事（只对 zeus 进步），两者叠加最严 |
+| Prism 的起点 | PR #3 第一次评估无条件写 `best.pth` | 先用出发权重打一遍评估牌山作为基准，Prism 必须赢过它 | 否则 Prism 可能把比自对弈 best 更弱的权重当成 best |
+| 验收牌山 | PR #1 的 `eval`/`gauntlet` 和训练中评估用同一组牌山（种子键 0x4B1C，从 100000 起） | 晋级用 `PANEL_KEY`，验收用 `HELDOUT_KEY`；`eval --panel` 可显式用晋级牌山 | best 是在晋级牌山上挑出来的，再在同一组牌山上验收会高估 |
+| 评估指标 | PR #1 用平均名次（2.50 基准），PR #4 用天凤点数 | 两个都输出；判定（STRONGER / WEAKER）看平均名次的置信区间，晋级看配对点数 | 和 zeus 比的成功标准保持 PR #1 的定义；晋级要和安定段位一致的目标 |
+| 名次效用 | 搜索和 Prism 用 `[6,3,0,-9]`，评估用 `[90,45,0,-135]` | 不改 | 两者成比例（÷15），排序和显著性完全一样，不是真冲突 |
+| 额外对手的评估频率 | PR #1 每次评估都打 | 只在门控通过时打 | 门控不通过时结果不影响决策；省下每次 2,000 个半庄 |
+| 入口和配置 | 三个模块各自一套参数 | `python -m hikari -c CONFIG ...`，配置加 `[prism]`、`[search]` 段 | 一个文件管所有路径和超参 |
+
 ## 1. 现有方案对比
 
 | 系统 | 训练方式 | 公开情况 | 对 Hikari 的启发 |
@@ -239,8 +339,9 @@ python -m hikari.train -c hikari/cloud/config.cloud.toml eval --ckpt /root/data/
 
 * **zeus 不进训练对手池**：它只作为初始权重和老师之一，训练中从不和它对打，模型没法专门学「怎么剥削 zeus」。
 * **Aegis_v2 也留出**：既不进对手池也不作老师，只用来检查泛化。
-* **评估用留出的牌山**：评估的种子键和训练完全不同，不会在训练见过的牌山上测。
-* **晋级要过两关**：每次评估除了对 zeus，还要对 Throne_v2 和留出的 Aegis_v2 各打 1,000 个半庄；
+* **评估用留出的牌山**：评估的种子键和训练完全不同，不会在训练见过的牌山上测；最终验收（`eval`、`gauntlet`、`compare`）
+  又和晋级用的牌山分开（见第 0 节）。
+* **晋级要过两关**：先过配对序贯门控（第 13 节），通过后再对 Throne_v2 和留出的 Aegis_v2 各打 1,000 个半庄；
   对任何一个显著变弱，就算对 zeus 进步了也不更新 `best.pth`。
 * **最终验收 `gauntlet`**：对 zeus 显著更强，且对其它模型都不显著更弱，才算通过。
 
@@ -274,3 +375,56 @@ CPU 只用了 25–30%，GPU 在生成和训练同时进行时达到 76–97%：
   `actor_agree`、`rho`、`rho_truncated` 可以直接看差距）。
 * **热启动**：`bc` 阶段小网络和大网络同时学老师的分布；没有 `bc.pth` 时，前 `warmup_iters` 轮仍由大网络打牌，小网络边看边学。
 * 最终交付、评估和快照都是大网络，和 zeus 比的也是大网络。
+
+## 13. 从开源日麻项目里吸收的做法（`duplicate.py`、熵退火）
+
+调研了 GitHub 上公开的日麻训练方案和论文（Mortal 及其分支 Mortal-Policy、TanyaoDojo、hongdp/LLM_Mahjong、
+kanachan、Akochan、mjx、Mahjax、hydra、RiichiEnv、RiichiLM、Meowjong、windshadow233 的 Suphx 复现、Epsilon，
+以及 Suphx、ACH、VLOG、Mahjax、Meowjong、IJCAI 麻将比赛等论文），只把**有对照实验支撑、且 Hikari 还没有**的做法整合进来。
+
+### 已整合
+
+| 做法 | 来源与证据 | 在 Hikari 里 |
+| --- | --- | --- |
+| 按牌山分组的统计 | TanyaoDojo：置信区间按「同一牌山的 4 局」算，不按单局算；配对后每组标准差约 45 分 | `evaluate()` 现在额外返回每个牌山的天凤点数（`groups`）、按牌山计算的 `avg_pt` 和 95% 置信区间 |
+| 同一牌山配对比较 | TanyaoDojo、LLM_Mahjong：所有比较都在共享牌山上做，结论用标准误表示 | 自对弈评估每次用同一组固定牌山，候选模型和当前 best 逐牌山相减，运气基本抵消 |
+| 序贯晋级门控 | TanyaoDojo：序贯检验和固定 12k 局门槛做出同样的取舍，只用约一半对局 | 每次 250 个牌山，候选比 best 差 2 个标准误就提前停；打满全部牌山、领先 `promote_z` 个标准误才更新 `best.pth`。原来的规则是「历次评估里平均名次最低的那次」，会系统性地选中运气最好的一次 |
+| 以评估目标作为选择标准 | TanyaoDojo：「训练目标必须等于评估目标」，Mahjax 线因为按单局点数训练失败 | best 按天凤凤凰桌点数（+90/+45/0/−135）选，和安定段位一致 |
+| 决策类型诊断 | TanyaoDojo：和 Mortal v4 的差距几乎都在押引（−0.15）和立直判断（−0.18），普通打牌约为 0；LLM_Mahjong：瓶颈在面对立直时的多步弃和 | 每次评估输出和了率、放铳率、立直率、副露率，写进 `metrics.jsonl` |
+| 训练末期熵退火 | LLM_Mahjong exp102：+0.68 ± 0.28 个百分点，全部来自进攻 | `entropy_anneal_start / entropy_anneal_iters / entropy_target_final`，熵目标线性下降，自适应熵系数随之收紧 |
+| `compare` 命令 | 同上 | `python -m hikari.train -c ... compare --a A.pth --b mortal:B.pth --opponent mortal:zeus.pth --seeds 1000`，两个模型在同一批牌山上对同一个对手，给出差值、95% 区间和结论，可以提前停 |
+
+按 TanyaoDojo 测得的每牌山配对标准差 45 分模拟（1,000 个牌山，每次 250 个）：
+
+| 候选真实差距（点/半庄） | 门控用掉的对局 | 门控下被晋级的概率 | 「均值更好就晋级」的概率 |
+| --- | --- | --- | --- |
+| −6 | 42% | 0.00 | 0.00 |
+| −3 | 75% | 0.00 | 0.01 |
+| −1 | 94% | 0.05 | 0.24 |
+| 0 | 97% | 0.14 | 0.48 |
+| +3 | 100% | 0.87 | 0.98 |
+
+也就是说门控主要防止把「其实一样或略差」的权重当成新的 best；省下的对局取决于候选有多差。
+1,000 个牌山能分辨的差距大约是 ±3 点/半庄，更小的差距要上云后加大 `seeds`（TanyaoDojo：0.5 点需要 20 万局以上）。
+
+### 有对照实验、但结论是「没用」或「不适合现在做」的
+
+| 做法 | 证据 | 处理 |
+| --- | --- | --- |
+| Oracle guiding（神谕信息逐渐去掉） | LLM_Mahjong exp68、exp132：−1.28 ± 0.61 个百分点 | 不做策略版神谕蒸馏；神谕 critic 只作基线，保留 |
+| 牌色置换数据增强 | TanyaoDojo：+0.00 ± 0.60 | 不做 |
+| 放大网络 | LLM_Mahjong：同类网络放大 5.7 倍只有 +0.41 ± 0.60；TanyaoDojo：+v4 大小网络 −0.18 | 先不放大；换网络**类型**（CNN→ConvFormer，+5.0 个百分点）才有用，Hikari 已经在 ResNet 里插了牌种注意力 |
+| 放铳惩罚等奖励塑形、PBRS | LLM_Mahjong exp73/74/85/90/95：去掉惩罚后防守会退回 | 不做，奖励保持纯名次（GRP） |
+| 反事实 rollout 优势、推理时搜索 | LLM_Mahjong 在 CNN 上无显著提升（exp72、exp86、exp100） | 由路线图线程（Prism、PR #2）负责；建议只用在押引和立直这类决策上 |
+| 对手池偏重强模型 | TanyaoDojo：−0.23（不显著） | 保持 PFSP |
+| 数据按玩家水平筛选 | TanyaoDojo：只用最强 25% 玩家的牌谱 +0.55，但进入在线训练后增益消失 | Hikari 的 BC 数据来自老师集成，不适用 |
+
+### 其他项目的情况（供参考）
+
+* **Mortal-Policy**：Mortal v4 改成策略梯度，离线 AWR → 在线带重要性采样和 PPO 截断的策略梯度，作者称比价值方法更稳更强，权重未公开。和 Hikari 的 BC → ACH 是同一路线。
+* **LLM_Mahjong**：2M 参数 ConvFormer 纯自对弈 PPO，2.56 亿局后对自家 BC 模型 0.523 的牌山胜率，和 Mortal 同档；单 GPU 租用约 121 美元到 1.92 亿局。说明小模型加大量自对弈在单卡上可行。
+* **TanyaoDojo**：Mortal 结构的离线 Q 学习 + 锚定在线 RL，独立训练的最好模型对 Mortal v4 仍是 −0.64 点；在 Mortal v4 权重上微调（A²）是 +0.12 ± 0.10，即从强模型继续训练才是最可行的超越路径，这也是 Hikari 继承 zeus 等模型的原因。
+* **hydra v3 / Mahjax**：把规则引擎搬到 GPU（Mahjax 8 张 A100 每秒 100 万到 200 万步，hydra 在 RTX 5070 上每秒约 30 万个 RL 决策）。吞吐量远高于 libriichi，但规则需要和天凤逐项对齐，暂不迁移。
+* **kanachan**：雀魂大规模牌谱 + Transformer，牌作为 token，不用人工特征；没有公开权重和强度。
+* **RiichiEnv**：Rust 高速环境，兼容 Mortal 的 mjai 流程，可作为第二套规则引擎做交叉验证。
+* **Akochan、MajsoulAI、Archer**：基于期望值计算或未公开训练方法，没有可直接复用的训练代码。

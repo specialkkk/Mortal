@@ -617,10 +617,16 @@ def _add_train_args(ap):
 
 
 def main(argv=None):
+    from .cli import pre_parse_config, config_defaults, fill_ckpt
+    cfg = pre_parse_config(argv)
+    defaults = config_defaults(cfg, 'prism')
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('-c', '--config', help='shared Hikari config (see hikari/cli.py)')
     sub = ap.add_subparsers(dest='cmd', required=True)
+    subs = []
     for name in ('label', 'train', 'loop'):
         p = sub.add_parser(name)
+        subs.append(p)
         p.add_argument('--ckpt', help='Hikari checkpoint')
         p.add_argument('--mortal', help='Mortal v4 checkpoint (through init_from_mortal)')
         p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -642,8 +648,13 @@ def main(argv=None):
             p.add_argument('--gen-temperature', type=float, default=1.0)
             p.add_argument('--eval-opponent', help='e.g. mortal:/path/zeus.pth; evaluated every --eval-every iterations')
             p.add_argument('--eval-every', type=int, default=5)
-            p.add_argument('--eval-seeds', type=int, default=250)
-    args = ap.parse_args(argv)
+            p.add_argument('--eval-seeds', type=int, default=0, help='walls on the promotion panel (default: [eval] seeds, else 250)')
+            p.add_argument('--eval-extra', action='append', metavar='NAME=SPEC',
+                           help='extra veto opponent, e.g. Aegis_v2=mortal:/path/Aegis_v2.pth (repeatable; adds to [eval.extra_opponents])')
+    for p in subs:
+        p.set_defaults(**defaults)
+    args = fill_ckpt(ap.parse_args(argv))
+    args.eval_section = (cfg or {}).get('eval')
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     device = torch.device(args.device)
     net, src = load_any(args, device)
@@ -681,12 +692,32 @@ def _glob_shards(spec):
     return sorted(glob.glob(spec))
 
 
+def eval_config(args):
+    """Promotion settings for ``loop``: the ``[eval]`` section of the training
+    config (``-c``), so Prism and self-play share one rule; ``--eval-*``
+    flags override it."""
+    ev = dict(getattr(args, 'eval_section', None) or {})
+    if args.eval_opponent:
+        ev['opponent'] = args.eval_opponent
+    if args.eval_seeds:
+        ev['seeds'] = args.eval_seeds
+    ev.setdefault('seeds', 250)
+    ev.setdefault('chunk_seeds', min(250, ev['seeds']))
+    for item in args.eval_extra or []:
+        name, spec = item.split('=', 1)
+        ev.setdefault('extra_opponents', {})
+        ev['extra_opponents'] = dict(ev['extra_opponents'], **{name: spec})
+    return ev
+
+
 def run_loop(args, net, src, device):
     """generate -> label -> train, resumable from ``<out>/latest.pth``."""
     import copy
     import secrets
     from .engine import HikariEngine
-    from .train import EMA, selfplay_games, evaluate
+    from .train import EMA, selfplay_games, gated_eval, promotion_eval, reference_groups_for, public
+    from .stats import format_summary
+    from .duplicate import format_eval
     out = args.out or 'runs/prism'
     os.makedirs(out, exist_ok=True)
     state_file = os.path.join(out, 'loop.json')
@@ -706,6 +737,19 @@ def run_loop(args, net, src, device):
     anchor = copy.deepcopy(net).eval().requires_grad_(False)
     cfg = cfg_from_args(args, device)
     utility = make_utility(args)
+    ev_cfg = eval_config(args)
+    best_groups_file = os.path.join(out, 'best_groups.json')
+    best_groups = json.load(open(best_groups_file)) if os.path.exists(best_groups_file) else None
+    if ev_cfg.get('opponent') and best_groups is None:
+        # Prism must beat the weights it started from (e.g. selfplay's
+        # best.pth), not just its own first evaluation
+        best_groups = reference_groups_for(os.path.join(out, 'best.pth'), ev_cfg, device, out)
+        if best_groups is None:
+            log.info('playing the promotion panel once with the starting weights (the bar Prism has to clear)')
+            best_groups = gated_eval(ema.net if ema else net, ev_cfg['opponent'], dict(ev_cfg, gate=False), device,
+                                     os.path.join(out, 'eval_games_start'))['groups']
+        with open(best_groups_file, 'w') as f:
+            json.dump(best_groups, f)
     while not args.iterations or st['iteration'] < args.iterations:
         it = st['iteration']
         play = ema.net if ema is not None else net
@@ -715,7 +759,7 @@ def run_loop(args, net, src, device):
         b = HikariEngine(play, name='trainee', device=device, temperature=args.gen_temperature,
                          enable_amp=device.type == 'cuda')
         t0 = time.time()
-        _, files = selfplay_games(a, b, game_dir, (st['seed_cursor'], st['seed_key']), args.games)
+        _, files = selfplay_games(lambda i: (a, b), game_dir, (st['seed_cursor'], st['seed_key']), args.games)
         st['seed_cursor'] += args.games
         t1 = time.time()
         cfg.seed = args.seed + it
@@ -736,14 +780,21 @@ def run_loop(args, net, src, device):
         st['iteration'] = it + 1
         rec = dict(iteration=it, gen_sec=t1 - t0, label_sec=t2 - t1, train_sec=t3 - t2, new_labels=labeler.stats['labeled'],
                    window_shards=len(window), **{k: v for k, v in tst.items()})
-        if args.eval_opponent and (it + 1) % args.eval_every == 0:
-            kind, p = args.eval_opponent.split(':', 1)
-            ev = evaluate(ema.net if ema else net, kind, p, args.eval_seeds, device, os.path.join(out, 'eval_games'))
-            rec['eval'] = ev
-            score = ev.get('avg_rank') if isinstance(ev, dict) else None
-            if score is not None and (st['best'] is None or score < st['best']):
-                st['best'] = score
+        if ev_cfg.get('opponent') and (it + 1) % args.eval_every == 0:
+            # same promotion rule as selfplay (train.promotion_eval): paired
+            # sequential gate vs the current best on the fixed panel, then the
+            # veto against the extra opponents
+            s, promote, extras = promotion_eval(ema.net if ema else net, ev_cfg, device, out, best_groups)
+            rec['eval'] = public(s)
+            if extras:
+                rec['eval_extra'] = extras
+            log.info(f'eval: {format_summary(s)} {format_eval(s)} -> {s["verdict"]}; {s["decision"]}')
+            if promote:
+                st['best'] = s['avg_pt']
+                best_groups = s['groups']
                 save_net(os.path.join(out, 'best.pth'), ema.net if ema else net, src, iteration=it)
+                with open(best_groups_file, 'w') as f:
+                    json.dump(best_groups, f)
         save_net(latest, net, src, ema=ema.net.state_dict() if ema else None, iteration=it)
         with open(state_file, 'w') as f:
             json.dump(st, f)
