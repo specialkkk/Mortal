@@ -27,7 +27,7 @@ compile = true                 # torch.compile for the learner (Linux)
 
 [init]
 mortal = '/root/data/hikari/models/zeus.pth'     # replace with the round-robin winner
-q_temperature = 0.1
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [teachers]
 files = [
@@ -35,7 +35,7 @@ files = [
     '/root/data/hikari/models/Throne_v2.pth',
     '/root/data/hikari/models/Lance_v3.pth',
 ]
-q_temperature = 0.1
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [model]
 backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
@@ -80,7 +80,7 @@ ratio_clip = 0.5
 logit_threshold = 6.0
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
-entropy_beta = 1e-4
+entropy_beta = 5e-4
 anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
 anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
 value_weight = 0.5

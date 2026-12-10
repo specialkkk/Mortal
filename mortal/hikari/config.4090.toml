@@ -26,7 +26,7 @@ compile = false                # torch.compile; enable on Linux/WSL with triton 
 
 [init]
 mortal = 'D:/majhongai/models/zeus.pth'     # replace with the round-robin winner
-q_temperature = 0.1
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [teachers]
 files = [
@@ -34,7 +34,7 @@ files = [
     'D:/majhongai/models/Throne_v2.pth',
     'D:/majhongai/models/Lance_v3.pth',
 ]
-q_temperature = 0.1
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [model]
 backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
@@ -79,7 +79,7 @@ ratio_clip = 0.5
 logit_threshold = 6.0
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
-entropy_beta = 1e-4
+entropy_beta = 5e-4
 # End-of-training entropy anneal (hongdp/LLM_Mahjong: +0.68 pp, offence only).
 # When you decide to wrap up a run, set the start to the current iteration:
 # entropy_anneal_start = 600
