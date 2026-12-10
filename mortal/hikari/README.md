@@ -212,7 +212,17 @@ duplicate 牌山（同一牌山 4 个座位轮换，自对弈和评估都有，�
 Windows 下编译 libriichi：`cargo build -p libriichi --lib --release`，再把 `target/release/riichi.dll`
 复制成 `mortal/libriichi.pyd`。
 
-## 10. 从开源日麻项目里吸收的做法（`duplicate.py`、熵退火）
+## 10. 云服务器（RTX 5090 等）
+
+```bash
+HIKARI_CN=1 bash hikari/cloud/setup.sh /root/data/hikari   # 国内镜像；Rust + CUDA PyTorch + 编译 libriichi + 测试
+# 把模型放到 /root/data/hikari/models/，然后按 hikari/cloud/config.cloud.toml 顶部的步骤 0-2 执行
+```
+
+`config.cloud.toml` 和 4090 版是同一条流程，区别在于：Linux 下打开 `torch.compile`（训练）和 CUDA Graphs（推理）；
+`actor_devices = 'auto'` 会把对局分到所有可见 GPU 上，训练放在 `device` 指定的卡上，多卡时并行对局数自动设为 GPU 数 × 2；
+每轮 2,000 个半庄，24GB 的 4090/4090D 用 512 的批大小（32GB 以上可以用 1024）。路径默认按仙宫云的数据盘 `/root/data`。RTX 50 系列需要 CUDA 12.8 以上的 PyTorch（`CUDA_WHL=cu128`，脚本默认）。
+## 11. 从开源日麻项目里吸收的做法（`duplicate.py`、熵退火）
 
 调研了 GitHub 上公开的日麻训练方案和论文（Mortal 及其分支 Mortal-Policy、TanyaoDojo、hongdp/LLM_Mahjong、
 kanachan、Akochan、mjx、Mahjax、hydra、RiichiEnv、RiichiLM、Meowjong、windshadow233 的 Suphx 复现、Epsilon，

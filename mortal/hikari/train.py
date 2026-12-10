@@ -315,7 +315,7 @@ def selfplay_games(make_engines, log_dir, seed_start, seed_count, threads=1):
 
     def run(i):
         start = seed_start[0] + sum(chunks[:i])
-        a, b = make_engines()
+        a, b = make_engines(i)
         env = OneVsThree(disable_progress_bar=True, log_dir=path.join(log_dir, str(i)))
         return env.py_vs_py(challenger=a, champion=b, seed_start=(start, seed_start[1]), seed_count=chunks[i])
 
@@ -554,8 +554,15 @@ def run_selfplay(cfg, iterations=None):
 
     sp_cache = configure_sp_cache(c.get('sp_cache_entries', 1_000_000)) if c.get('sp_cache', True) else None
     pipeline = c.get('pipeline', True)
-    eng_kw = dict(device=device, temperature=temperature, enable_amp=amp,
+    eng_kw = dict(temperature=temperature, enable_amp=amp,
                   compile=c.get('compile_inference', False), batch_buckets=c.get('batch_buckets', False))
+    # Multi-GPU: arenas are spread round-robin over actor devices; learning
+    # stays on cfg['device']. 'auto' = every visible GPU.
+    actor_devices = c.get('actor_devices', 'auto')
+    if actor_devices == 'auto':
+        n_gpu = torch.cuda.device_count() if device.type == 'cuda' else 0
+        actor_devices = [f'cuda:{i}' for i in range(n_gpu)] or [str(device)]
+    actor_devices = [torch.device(d) for d in actor_devices]
     from concurrent.futures import ThreadPoolExecutor
     gen_pool = ThreadPoolExecutor(1)
 
@@ -568,11 +575,16 @@ def run_selfplay(cfg, iterations=None):
         if opp_name is not None:
             m = league.members[opp_name]
 
-        def make_engines():
-            trainee = HikariEngine(behaviour, name='trainee', **eng_kw)
+        actor_nets = {}
+        for d in actor_devices:
+            actor_nets[str(d)] = behaviour if d == device else copy.deepcopy(behaviour).to(d)
+
+        def make_engines(i):
+            d = actor_devices[i % len(actor_devices)]
+            trainee = HikariEngine(actor_nets[str(d)], name='trainee', device=d, **eng_kw)
             if opp_name is None:
-                return trainee, HikariEngine(behaviour, name='trainee', **eng_kw)
-            return trainee, opponent_engine(m['kind'], m['path'], device, 'opponent', temperature=temperature, greedy=False)
+                return trainee, HikariEngine(actor_nets[str(d)], name='trainee', device=d, **eng_kw)
+            return trainee, opponent_engine(m['kind'], m['path'], d, 'opponent', temperature=temperature, greedy=False)
 
         seeds = c['seeds_per_iter']
         start = (seed_cursor, seed_key)
@@ -587,13 +599,15 @@ def run_selfplay(cfg, iterations=None):
         return gen_pool.submit(job)
 
     gen_threads = c.get('gen_threads', 'auto')
-    if gen_threads == 'auto':
+    if gen_threads == 'auto' and len(actor_devices) > 1:
+        gen_threads = 2 * len(actor_devices)
+    elif gen_threads == 'auto':
         # Rust (rayon) already spreads game simulation and feature encoding
         # over every core; a few concurrent arenas keep the GPU busy while
         # the others are on the CPU.
         gen_threads = max(2, min(8, (os.cpu_count() or 4) // 6))
     log.info(f'cpu cores: {os.cpu_count()}, rayon threads: {os.environ.get("RAYON_NUM_THREADS", "all")}, '
-             f'arenas in parallel: {gen_threads}, pipeline: {pipeline}, sp cache: {sp_cache is not None}')
+             f'arenas in parallel: {gen_threads}, actor devices: {[str(d) for d in actor_devices]}, pipeline: {pipeline}, sp cache: {sp_cache is not None}')
     pending = submit_generation(it)
     while it < end_it:
         t0 = time.time()
