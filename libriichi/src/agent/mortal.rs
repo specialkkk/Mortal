@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use crossbeam::sync::WaitGroup;
 use ndarray::prelude::*;
-use numpy::{PyArray1, PyArray2};
+use numpy::{PyArray2, PyArray3};
 use parking_lot::Mutex;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -123,24 +123,25 @@ impl MortalBatchAgent {
         let start = Instant::now();
         self.last_batch_size = sync_fields.states.len();
 
+        // One contiguous (N, C, 34) batch built here, without the GIL,
+        // instead of N small arrays that Python then has to np.stack while
+        // holding the GIL (≈70 MB per step for v4 at batch 500): other arenas
+        // and the learner thread can run Python meanwhile, and the engine
+        // gets a ready array.
+        let states = stack_2d(&sync_fields.states);
+        sync_fields.states.clear();
+        let masks = stack_1d(&sync_fields.masks);
+        sync_fields.masks.clear();
+        let invisible_states = self.is_oracle.then(|| {
+            let v = stack_2d(&sync_fields.invisible_states);
+            sync_fields.invisible_states.clear();
+            v
+        });
+
         (self.actions, self.q_values, self.masks_recv, self.is_greedy) = Python::with_gil(|py| {
-            let states: Vec<_> = sync_fields
-                .states
-                .drain(..)
-                .map(|v| PyArray2::from_owned_array(py, v))
-                .collect();
-            let masks: Vec<_> = sync_fields
-                .masks
-                .drain(..)
-                .map(|v| PyArray1::from_owned_array(py, v))
-                .collect();
-            let invisible_states: Option<Vec<_>> = self.is_oracle.then(|| {
-                sync_fields
-                    .invisible_states
-                    .drain(..)
-                    .map(|v| PyArray2::from_owned_array(py, v))
-                    .collect()
-            });
+            let states = PyArray3::from_owned_array(py, states);
+            let masks = PyArray2::from_owned_array(py, masks);
+            let invisible_states = invisible_states.map(|v| PyArray3::from_owned_array(py, v));
 
             let args = (states, masks, invisible_states);
             self.engine
@@ -590,4 +591,22 @@ impl BatchAgent for MortalBatchAgent {
             meta: Some(meta),
         })
     }
+}
+
+fn stack_2d(v: &[Array2<f32>]) -> Array3<f32> {
+    let (r, c) = v.first().map_or((0, 0), |a| a.dim());
+    let mut out = Array3::zeros((v.len(), r, c));
+    for (mut dst, src) in out.axis_iter_mut(Axis(0)).zip(v) {
+        dst.assign(src);
+    }
+    out
+}
+
+fn stack_1d(v: &[Array1<bool>]) -> Array2<bool> {
+    let n = v.first().map_or(0, |a| a.len());
+    let mut out = Array2::from_elem((v.len(), n), false);
+    for (mut dst, src) in out.axis_iter_mut(Axis(0)).zip(v) {
+        dst.assign(src);
+    }
+    out
 }

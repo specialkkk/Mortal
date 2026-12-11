@@ -9,6 +9,7 @@ See hikari/README.md for the design.
 """
 import argparse
 import copy
+import gc
 import glob
 import json
 import logging
@@ -225,6 +226,19 @@ class Meter:
 
     def mean(self):
         return {k: v / max(self.n, 1) for k, v in self.sums.items()}
+
+
+def memory_stats(device):
+    """RAM / VRAM figures logged with every iteration's metrics."""
+    from .memory import GB, process_rss, system_memory
+    total, avail = system_memory()
+    m = {'mem_proc_gb': round(process_rss(os.getpid(), children=False) / GB, 2)}
+    if avail is not None:
+        m['mem_free_gb'] = round(avail / GB, 2)
+    if device.type == 'cuda':
+        m['cuda_peak_alloc_gb'] = round(torch.cuda.max_memory_allocated(device) / GB, 2)
+        m['cuda_reserved_gb'] = round(torch.cuda.memory_reserved(device) / GB, 2)
+    return m
 
 
 def write_metrics(run_dir, record):
@@ -459,6 +473,8 @@ def promotion_eval(net, ev, device, log_dir, best_groups):
     2. Anti-overfitting veto (PR #1): only if step 1 says promote, play every
        ``ev['extra_opponents']`` model; a candidate that is significantly
        weaker than any of them is not promoted, however good it is vs zeus.
+    3. ``ev['monitor_opponents']`` (``monitor_seeds`` each) are played at every
+       eval, promoted or not, for tracking only.
 
     Returns (summary, promote, extras)."""
     s = gated_eval(net, ev['opponent'], ev, device, path.join(log_dir, 'eval_games'), reference_groups=best_groups)
@@ -476,6 +492,14 @@ def promotion_eval(net, ev, device, log_dir, best_groups):
             if s2['verdict'] == 'WEAKER (significant)':
                 promote = False
                 s['decision'] = f'vetoed ({name})'
+    # 3. monitor opponents: always played and logged, never block promotion
+    for name, spec in (ev.get('monitor_opponents') or {}).items():
+        k2, p2 = spec.split(':', 1)
+        s2 = evaluate(net, k2, p2, ev.get('monitor_seeds', ev.get('extra_seeds', 250)), device,
+                      path.join(log_dir, f'eval_games_{name}'), pts=ev.get('pts'))
+        s2['verdict'] = verdict(s2, ev.get('target'))
+        extras[name] = public(s2)
+        log.info(f'monitor vs {name}: {format_summary(s2)} -> {s2["verdict"]}')
     return s, promote, extras
 
 
@@ -494,6 +518,34 @@ def reference_groups_for(best_ckpt, ev, device, log_dir):
 def public(summary):
     """Summary without the bulky per-wall data, for logs and metrics."""
     return {k: v for k, v in summary.items() if k not in ('groups', 'diag_counts')}
+
+
+def in_quiet_hours(sched, now=None):
+    """``[schedule] quiet_hours = [start, end]`` in local hours, e.g. [0, 4];
+    the window may wrap midnight, e.g. [23, 7]."""
+    q = sched.get('quiet_hours')
+    if not q:
+        return False
+    h = time.localtime(now).tm_hour + time.localtime(now).tm_min / 60
+    a, b = q
+    return a <= h < b if a <= b else (h >= a or h < b)
+
+
+def quiet_pause(sched, busy_sec):
+    """During quiet hours, idle so the machine is busy only ``quiet_duty`` of
+    the time (default 0.5); re-checks the clock every minute so full speed
+    resumes as soon as the window ends."""
+    duty = float(sched.get('quiet_duty', 0.5))
+    if busy_sec <= 0 or duty >= 1 or not in_quiet_hours(sched):
+        return 0.0
+    want = busy_sec * (1 / max(duty, 0.05) - 1)
+    slept = 0.0
+    log.info(f'quiet hours: idling up to {want:.0f}s (duty {duty})')
+    while slept < want and in_quiet_hours(sched):
+        d = min(60.0, want - slept)
+        time.sleep(d)
+        slept += d
+    return slept
 
 
 def verdict(s, target=None):
@@ -766,6 +818,7 @@ def run_selfplay(cfg, iterations=None):
     log.info(f'cpu cores: {os.cpu_count()}, rayon threads: {os.environ.get("RAYON_NUM_THREADS", "all")}, '
              f'arenas in parallel: {gen_threads}, actor devices: {[str(d) for d in actor_devices]}, pipeline: {pipeline}, sp cache: {sp_cache is not None}')
     pending = submit_generation(it)
+    last_busy = 0.0
     while it < end_it:
         t0 = time.time()
         # ---- 1. games for this iteration (already running in the background)
@@ -774,6 +827,10 @@ def run_selfplay(cfg, iterations=None):
         if opp_name is not None:
             s = summarize(rankings)
             league.record(opp_name, s['avg_rank'], s['games'])
+        # quiet hours: nothing runs between here and the next submit, so
+        # idling now lowers the average CPU/GPU load to ~quiet_duty
+        quiet_pause(cfg.get('schedule', {}), last_busy)
+        t0 = time.time() - t_wait
         if pipeline and it + 1 < end_it:
             # next iteration's games are played by the current (pre-update)
             # weights; ACH's ratio uses exactly that behaviour policy
@@ -782,6 +839,19 @@ def run_selfplay(cfg, iterations=None):
         # ---- 2. learn from the trainee seats
         loader = make_loader(dict(c, num_workers=0) if sp_cache is not None else c,
                              files, cfg, reward_fn, ['trainee'], trust_seed=True)
+        # In actor mode the reference policy for the ACH ratio / gate, the
+        # V-trace rho and approx_kl is the learner as it was at the start of
+        # this iteration (pi_old), not the current learner: with the current
+        # (detached) learner the ratio is identically 1, the gate never fires
+        # and the KL-targeted lr only ever goes up.
+        # With kl_stop the same snapshot gives the exact per-iteration
+        # KL(pi_old || pi) for early stopping.
+        kl_stop = c.get('kl_stop', 0)
+        learner_old = (copy.deepcopy(net).eval().requires_grad_(False)
+                       if actor is not None or kl_stop else None)
+        policy_stopped = False
+        stop_batch, last_iter_kl = None, None
+        warmup = it < c.get('critic_warmup_iters', 0)
         net.train(); critic.train()
         if actor is not None:
             actor.train()
@@ -792,6 +862,8 @@ def run_selfplay(cfg, iterations=None):
             with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
                 old_logits = behaviour(obs, masks, with_aux=False)['logits'].float()
                 old_logp_a = (old_logits / temperature).log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+                # policy the learner is kept close to (trust region / warm-up KL)
+                ref_logits = learner_old(obs, masks, with_aux=False)['logits'].float() if learner_old is not None else old_logits
                 baseline = critic(obs, inv).float()
                 anchor_logits = anchor(obs, masks, with_aux=False)['logits'].float() if anchor is not None and anchor_w > 0 else None
             adv = rewards - baseline
@@ -804,13 +876,13 @@ def run_selfplay(cfg, iterations=None):
                 ref_logp_a, extra = old_logp_a, {}
                 if actor is not None:
                     # The behaviour policy (actor or a learner snapshot during
-                    # warm-up) differs from the learner. Use the current
-                    # learner (detached) as the reference policy and scale the
-                    # advantage by the truncated ratio rho = min(rho_bar,
-                    # pi_learner(a) / pi_behaviour(a)): untruncated, the ACH
-                    # estimate y(a) * A * rho / pi_learner(a) equals the exact
-                    # importance-weighted y(a) * A / pi_behaviour(a).
-                    ref_logp_a = (logits.detach() / temperature).log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+                    # warm-up) differs from the learner. Use pi_old (learner at
+                    # the start of the iteration) as the reference policy and
+                    # scale the advantage by the truncated ratio rho =
+                    # min(rho_bar, pi_old(a) / pi_behaviour(a)): untruncated,
+                    # the ACH estimate y(a) * A * rho / pi_old(a) equals the
+                    # exact importance-weighted y(a) * A / pi_behaviour(a).
+                    ref_logp_a = (ref_logits / temperature).log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
                     rho = (ref_logp_a - old_logp_a).exp()
                     rho_bar = acfg.get('rho_bar', 1.0)
                     adv = adv * rho.clamp(max=rho_bar)
@@ -818,12 +890,32 @@ def run_selfplay(cfg, iterations=None):
                 pl, pstats = policy_loss_fn(
                     logits / temperature, ref_logp_a, masks, actions, adv,
                     ratio_clip=lw.get('ratio_clip', 0.5), logit_threshold=lw.get('logit_threshold', 6.0),
+                    **({'max_is_weight': lw['max_is_weight']} if 'max_is_weight' in lw else {}),
                 )
                 ent = entropy(logits, masks)
+                if learner_old is not None:
+                    with torch.no_grad():
+                        iter_kl = kl_to_anchor(ref_logits, logits.detach(), masks)  # KL(pi_old || pi)
+                    extra['iter_kl'] = iter_kl
+                    last_iter_kl = iter_kl.item()
+                    # per-iteration trust region (PPO-style early stop): once
+                    # the policy has moved kl_stop away from pi_old, only the
+                    # critic / heads keep learning this iteration
+                    if kl_stop and not warmup and not policy_stopped and iter_kl.item() > kl_stop:
+                        policy_stopped = True
+                        stop_batch = meter.n
+                        log.info(f'iteration {it + 1}: policy early stop at batch {meter.n} (KL {iter_kl.item():.4f} > {kl_stop})')
                 aux, stats, _ = aux_losses(cfg, out, critic, obs, inv, rewards, ranks, version)
                 # first iterations: only fit the critic / heads so advantages are meaningful
-                pol_w = 0.0 if it < c.get('critic_warmup_iters', 0) else 1.0
+                pol_w = 0.0 if warmup or policy_stopped else 1.0
                 loss = pol_w * (pl - ent_w * ent) + aux
+                if pol_w == 0:
+                    # critic warm-up / after an early stop: value / belief
+                    # gradients still flow into the shared trunk; keep the
+                    # policy where it is
+                    hold = kl_to_anchor(logits, ref_logits, masks)
+                    loss = loss + lw.get('warmup_hold_kl', 1.0) * hold
+                    stats['hold_kl'] = hold
                 if anchor_logits is not None:
                     akl = kl_to_anchor(logits, anchor_logits, masks)
                     loss = loss + anchor_w * akl
@@ -867,17 +959,35 @@ def run_selfplay(cfg, iterations=None):
         # entropy anneal, all of it in offence).
         ent_target = entropy_target_at(lw, it)
         if ent_target is not None and meter.n:
-            ent_w = max(0.0, ent_w + lw.get('entropy_beta', 1e-4) * (ent_target - metrics['entropy']))
+            # two-sided controller: with entropy_weight_min < 0 the weight can
+            # turn into an entropy *penalty* when ACH's logit gate (which only
+            # lets the top logits fall) keeps spreading the policy past the target
+            ent_w = min(max(lw.get('entropy_weight_min', 0.0),
+                            ent_w + lw.get('entropy_beta', 1e-4) * (ent_target - metrics['entropy'])),
+                        lw.get('entropy_weight_max', math.inf))
             record['entropy_target'] = ent_target
         record['entropy_weight'] = ent_w
 
         # ---- 3. KL-controlled learning rate (as in Epsilon-Nano), snapshot / league / eval
         kl_target = c.get('kl_target', 0)
-        if kl_target and meter.n:
-            kl = abs(metrics.get('approx_kl', 0))
-            if kl > 2 * kl_target:
+        record['policy_early_stop'] = policy_stopped
+        if stop_batch is not None:
+            record['policy_stop_frac'] = stop_batch / max(meter.n, 1)
+        # no adaptation during critic warm-up: the policy is held still there,
+        # so a tiny KL would only inflate the lr the policy term starts with
+        if kl_target and meter.n and not warmup:
+            # the KL the policy update actually reached: at the end of the
+            # iteration (the mean over batches is diluted by held batches);
+            # an early stop means the steps were too large for one iteration
+            kl = abs(last_iter_kl if last_iter_kl is not None else metrics.get('approx_kl', 0))
+            if policy_stopped:
+                lr /= 2
+            elif kl > 2 * kl_target:
                 lr /= 1.5
-            elif kl < kl_target / 2:
+            elif kl < kl_target / 2 and not (ent_target is not None and meter.n
+                                              and metrics['entropy'] > 1.2 * ent_target):
+                # do not speed up a policy that is already spreading past
+                # the entropy target
                 lr *= 1.5
             lr = min(max(lr, c.get('min_lr', 1e-7)), c.get('max_lr', 1e-4))
             set_lr(opt, lr)
@@ -919,12 +1029,52 @@ def run_selfplay(cfg, iterations=None):
                 with open(best_groups_file, 'w') as f:
                     json.dump(best_groups, f)
                 log.info(f'new best at iteration {it}: {s["avg_pt"]:+.2f} pt/hanchan, avg rank {s["avg_rank"]:.4f}')
+        record.update(memory_stats(device))
         write_metrics(run_dir, record)
+        last_busy = time.time() - t0
+        # release this iteration's data right away (games, loader, snapshots,
+        # last batch) instead of keeping it alive until the next iteration
+        loader = learner_old = behaviour = files = rankings = batch = None
+        obs = inv = actions = masks = rewards = ranks = out = logits = loss = None
+        gc.collect()
+        if device.type == 'cuda':
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
     gen_pool.shutdown(wait=True)
     return it
 
 
 # --------------------------------------------------------------------------
+
+def rollback(cfg, src):
+    """Put the weights of ``src`` (e.g. best.pth, saved with the EMA/play
+    weights) back into the run's latest.pth and keep the iteration counter and
+    seed cursor, so self-play resumes from the better policy on new walls.
+    The optimizer state, lr and entropy weight are reset; the old latest.pth
+    is kept as latest_before_rollback_<iter>.pth."""
+    run_dir = cfg['run_dir']
+    latest = path.join(run_dir, 'latest.pth')
+    if not path.isabs(src) and not path.exists(src):
+        src = path.join(run_dir, src)
+    state = torch.load(latest, weights_only=True, map_location='cpu')
+    good = torch.load(src, weights_only=True, map_location='cpu')
+    backup = path.join(run_dir, f'latest_before_rollback_{state["iteration"]:06d}.pth')
+    shutil.copyfile(latest, backup)
+    state['net'] = good['net']
+    if good.get('critic') is not None:
+        state['critic'] = good['critic']
+    if state.get('ema') is not None:
+        state['ema'] = good['net']
+    for k in ('optimizer', 'lr', 'ent_w'):
+        state.pop(k, None)
+    state['rolled_back_from'] = {'file': src, 'iteration': good.get('iteration'), 'at_iteration': state['iteration']}
+    tmp = latest + '.tmp'
+    torch.save(state, tmp)
+    os.replace(tmp, latest)
+    log.info(f'latest.pth (iteration {state["iteration"]}) now holds the weights of {src} '
+             f'(iteration {good.get("iteration")}); previous state kept in {backup}')
+    return state['iteration']
+
 
 DEFAULTS = {
     'device': 'cuda:0' if torch.cuda.is_available() else 'cpu',
@@ -965,6 +1115,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('bc')
     sp = sub.add_parser('selfplay'); sp.add_argument('--iterations', type=int)
+    rb = sub.add_parser('rollback', help='resume self-play from an earlier checkpoint (e.g. best.pth)')
+    rb.add_argument('src', nargs='?', default='best.pth')
     gp = sub.add_parser('train-grp', help='train the GRP reward model on mjai logs (e.g. teacher games)')
     gp.add_argument('globs', nargs='+')
     gp.add_argument('--out', required=True)
@@ -1014,6 +1166,8 @@ def main(argv=None):
         gen_teacher_games(cfg, args.teacher, args.seeds, args.out)
     elif args.cmd == 'selfplay':
         run_selfplay(cfg, args.iterations)
+    elif args.cmd == 'rollback':
+        rollback(cfg, args.src)
     elif args.cmd == 'compare':
         compare(cfg, args.a, args.b, args.opponent, args.seeds, args.chunk, args.log_dir)
     else:

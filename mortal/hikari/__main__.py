@@ -11,11 +11,37 @@ The same ``-c`` config feeds every command (see hikari/cli.py). The old
 ``python -m hikari.train`` / ``hikari.prism`` / ``hikari.search_eval`` forms
 still work.
 """
+import os
 import sys
+import threading
+import time
+
+
+def _supervised_setup():
+    """Hooks for hikari.supervise: a liveness heartbeat file and a CUDA
+    memory cap that leaves headroom for everything else on the GPU."""
+    hb = os.environ.get('HIKARI_HEARTBEAT')
+    if hb:
+        def beat():
+            while True:
+                try:
+                    with open(hb, 'w') as f:
+                        f.write(str(time.time()))
+                except OSError:
+                    pass
+                time.sleep(30)
+        threading.Thread(target=beat, name='hikari-heartbeat', daemon=True).start()
+    frac = float(os.environ.get('HIKARI_CUDA_MEMORY_FRACTION', 0) or 0)
+    if 0 < frac < 1:
+        import torch
+        if torch.cuda.is_available():
+            for i in range(torch.cuda.device_count()):
+                torch.cuda.set_per_process_memory_fraction(frac, i)
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    _supervised_setup()
     # first positional token that is not the value of -c/--config
     i, cmd_at = 0, None
     while i < len(argv):

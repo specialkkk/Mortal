@@ -26,7 +26,7 @@ compile = false                # torch.compile; enable on Linux/WSL with triton 
 
 [init]
 mortal = 'D:/majhongai/models/zeus.pth'     # replace with the round-robin winner
-q_temperature = 0.1
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [teachers]
 files = [
@@ -34,7 +34,7 @@ files = [
     'D:/majhongai/models/Throne_v2.pth',
     'D:/majhongai/models/Lance_v3.pth',
 ]
-q_temperature = 0.1
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [model]
 backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
@@ -74,12 +74,19 @@ warmup_steps = 500
 new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x faster than the inherited ResNet
 
 [loss]
-policy_loss = 'ach'
-ratio_clip = 0.5
-logit_threshold = 6.0
+# PPO for warm starts from a sharp Mortal policy. With ACH the laptop run kept
+# spreading (entropy 0.13 -> 0.57 over 20 iterations, eval 2.512 -> 2.531):
+# 1/pi_old-weighted updates on rare actions random-walk between the +-logit
+# gates and pull the logits together. 'ach' stays available (ratio_clip 0.5).
+policy_loss = 'ppo'
+ratio_clip = 0.2
+logit_threshold = 10.0         # warm-started Mortal logits (Q/T) sit above 6 for the top action; 6 gated its positive updates only, so the policy flattened (entropy 0.13 -> 0.89 in one iteration)
+max_is_weight = 10.0           # cap 1/pi_old: noisy positive advantages on rare actions otherwise dominate
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
-entropy_beta = 1e-4
+entropy_beta = 2e-2            # laptop run: at 5e-3 the penalty grew ~0.0013/iteration, too slow to stop entropy 0.44 -> 0.57
+entropy_weight_min = -0.02     # two-sided: allow an entropy penalty to hold the target
+entropy_weight_max = 0.02
 # End-of-training entropy anneal (hongdp/LLM_Mahjong: +0.68 pp, offence only).
 # When you decide to wrap up a run, set the start to the current iteration:
 # entropy_anneal_start = 600
@@ -112,7 +119,8 @@ temperature = 1.0
 self_play_prob = 0.8           # other 20%: your models + past snapshots (PFSP); those are big nets, so slower
 critic_warmup_iters = 5
 kl_target = 0.01
-min_lr = 1e-7
+kl_stop = 0.03                 # per-iteration trust region: stop the policy update once KL(pi_old || pi) > kl_stop
+min_lr = 2e-8                  # the early-stop rule halves lr until one iteration of updates fits in kl_stop
 max_lr = 3e-5
 snapshot_every = 10
 max_snapshots = 20
@@ -153,6 +161,7 @@ pts = [90, 45, 0, -135]        # Tenhou Houou placement points: what stable dan 
 extra_seeds = 250              # 1,000 hanchans per extra opponent
 target = 2.48                  # goal: avg rank <= 2.48 vs 3x zeus (equal = 2.50); TARGET MET only on fresh walls
 confirm_seeds = 3000           # full screening eval <= target -> confirm on 12,000 fresh duplicate hanchans (-> target_met_<iter>.pth)
+monitor_seeds = 500            # 2,000 duplicate hanchans vs each monitor opponent
 [eval.extra_opponents]
 Throne_v2 = 'mortal:D:/majhongai/models/Throne_v2.pth'
 Aegis_v2 = 'mortal:D:/majhongai/models/Aegis_v2.pth'   # held out
@@ -160,6 +169,12 @@ Aegis_v2 = 'mortal:D:/majhongai/models/Aegis_v2.pth'   # held out
 # Read by `python -m hikari -c <this file> prism ...` (any flag of hikari.prism;
 # top_k = 3 is --top-k 3). --ckpt defaults to <run_dir>/best.pth, --grp to
 # [reward].grp_state_file, and `prism loop` promotes with the [eval] rule above.
+
+# played at every eval (promoted or not), tracking only. Lance_v3 tied zeus in
+# the round robin (2.453 vs 2.464). It is also a training opponent and a
+# teacher, so it is not held out: read it next to the zeus / Aegis_v2 numbers.
+[eval.monitor_opponents]
+Lance_v3 = 'mortal:D:/majhongai/models/Lance_v3.pth'
 [prism]
 rollouts = 8
 top_k = 3
@@ -179,3 +194,7 @@ belief = 'uniform'             # switch to 'model' once the belief heads are tra
 # belief = 'model'
 # max_depth = 16               # cut rollouts after 16 steps ...
 # cutoff = 'critic'            # ... and score them with the oracle critic (or 'value')
+
+[schedule]
+quiet_hours = [0, 4]           # local time: lighter load from 00:00 to 04:00
+quiet_duty = 0.5               # busy ~50% of the time during quiet hours
