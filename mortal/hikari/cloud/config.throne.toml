@@ -1,22 +1,27 @@
-# Model 1: Throne-scored model. Goal: beat 3x model_v4_20240308_best_min
-# ("light", Mortal v4 256x54) by +6..8 pt per hanchan in Throne placement
-# points (90/45/-45/-90); Tenhou points (90/45/0/-135) come next. Size is
-# not limited, strength first. The light model is ONLY the test opponent: never
-# an init, a teacher or a training opponent.
+# Model 1: Throne-scored model, strength first (size unlimited).
+# Final test: beat 3x model_v4_20240308_best_min ("light", Mortal v4 256x54) by
+# +6..8 pt per hanchan in Throne placement points (90/45/-45/-90); Tenhou
+# points (90/45/0/-135) come next.
+#
+# The light model is an EXTERNAL benchmark only: it appears nowhere in training
+# (no init, teacher, opponent, promotion gate or tuning). Checkpoints are
+# selected on zeus (Throne pt) and the held-out Aegis_v2; the light model is
+# played once, at the end, on fresh walls.
+#
 # Reference (4,000 duplicate hanchans vs 3x light, Throne pt):
-#   zeus +3.9 [1.9, 6.0], Lance_v3 +3.6, Hikari iter 10 +2.9; the
-#   zeus+Throne_v2+Lance_v3 ensemble is about +6 by extrapolation (2.459 vs zeus).
+#   zeus +3.9 [1.9, 6.0], Lance_v3 +3.6, Hikari iter 10 +2.9; light vs 3x zeus -3.0.
 #
 # Same network and start as the main cloud run (zeus init + tile attention,
 # ensemble distilled by `bc` with config.cloud.toml), then PPO self-play with a
-# Throne-shaped reward, promoted by Throne pt vs 3x light.
+# Throne-shaped reward.
 #
 #   C=hikari/cloud/config.throne.toml
 #   mkdir -p /root/data/hikari/runs/throne
 #   cp /root/data/hikari/runs/hikari/bc.pth /root/data/hikari/runs/throne/bc.pth   # ensemble-distilled start
-#   python -m hikari -c $C eval --ckpt /root/data/hikari/runs/throne/bc.pth \
-#       --opponent mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth --seeds 1000
 #   python -m hikari -c $C selfplay                                               # PPO, resumable
+# Final external test only (fresh walls, not used for any decision):
+#   python -m hikari -c $C eval --ckpt /root/data/hikari/runs/throne/best.pth \
+#       --opponent mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth --seeds 3000
 #
 # Each `eval` prints Throne and Tenhou pt with 95% CIs over walls.
 
@@ -133,16 +138,14 @@ batch_buckets = true           # pad inference batches to 32/64/128/... sizes
 compile_inference = true       # torch.compile + CUDA graphs for the actors
 actor_devices = 'auto'         # every visible GPU runs arenas; learner on `device`
 [selfplay.external_opponents]
-# The light model is the yardstick and stays OUT of training. zeus is not the
-# yardstick here, so it is a training opponent too.
-zeus = '/root/data/hikari/models/zeus.pth'
+# zeus is the selection yardstick: kept OUT of the training opponents.
 Throne_v1 = '/root/data/hikari/models/Throne_v1.pth'
 Throne_v2 = '/root/data/hikari/models/Throne_v2.pth'
 Lance_v3 = '/root/data/hikari/models/Lance_v3.pth'
 
 [eval]
 every = 10
-opponent = 'mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth'
+opponent = 'mortal:/root/data/hikari/models/zeus.pth'   # selection only on zeus + held-out models
 seeds = 1000                   # 4,000 duplicate hanchans on the same fixed walls every time
 chunk_seeds = 250
 futility_z = 2.0
@@ -150,14 +153,15 @@ promote_z = 1.0
 min_walls = 250
 pts = [90, 45, -45, -90]       # Throne placement points: Model 1's objective
 extra_seeds = 250
-# +6 Throne pt vs 3x light is about avg rank 2.41 (zeus: 2.442 <-> +3.9)
-target = 2.41
+# light is about -3 Throne pt vs zeus, so +6 vs light is roughly +2..3 vs zeus,
+# avg rank about 2.465 vs 3x zeus
+target = 2.465
 confirm_seeds = 3000           # 12,000 fresh duplicate hanchans before target_met_<iter>.pth
 monitor_seeds = 500
 [eval.extra_opponents]
 Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out, never trained against
 [eval.monitor_opponents]
-zeus = 'mortal:/root/data/hikari/models/zeus.pth'   # +6..8 Throne pt over zeus counts too
+Lance_v3 = 'mortal:/root/data/hikari/models/Lance_v3.pth'
 
 [prism]
 rollouts = 8
