@@ -1,38 +1,33 @@
-# Model 1: the LIGHTWEIGHT model (same size as model_v4_20240308_best_min,
-# Mortal v4 256 ch x 54 blocks, ~0.55x zeus compute per position).
-# Goal: beat 3x model_v4_20240308_best_min by +6..8 pt per hanchan in Throne
-# placement points (90/45/-45/-90); Tenhou points (90/45/0/-135) come next.
-# Reference (light_eval, 4,000 duplicate hanchans each, Throne pt):
-#   zeus +3.9 [1.9, 6.0], Lance_v3 +3.6, Hikari iter 10 +2.9, light vs 3x zeus -3.0.
+# Model 1: Throne-scored model. Goal: beat 3x model_v4_20240308_best_min
+# ("light", Mortal v4 256x54) by +6..8 pt per hanchan in Throne placement
+# points (90/45/-45/-90); Tenhou points (90/45/0/-135) come next. Size is
+# not limited, strength first. The light model is ONLY the test opponent: never
+# an init, a teacher or a training opponent.
+# Reference (4,000 duplicate hanchans vs 3x light, Throne pt):
+#   zeus +3.9 [1.9, 6.0], Lance_v3 +3.6, Hikari iter 10 +2.9; the
+#   zeus+Throne_v2+Lance_v3 ensemble is about +6 by extrapolation (2.459 vs zeus).
 #
-# Plan: warm start from the light model itself, distil the zeus + Throne_v2 +
-# Lance_v3 ensemble into it (soft targets on ensemble teacher games), then PPO
-# self-play with a Throne-shaped reward, promoted by Throne pt vs 3x light.
-# No tile-attention blocks: the result stays a plain Mortal 256x54 network and
-# `python -m hikari.export_mortal` turns it into a normal Mortal checkpoint.
+# Same network and start as the main cloud run (zeus init + tile attention,
+# ensemble distilled by `bc` with config.cloud.toml), then PPO self-play with a
+# Throne-shaped reward, promoted by Throne pt vs 3x light.
 #
-# Paths: /root/data/hikari as in config.cloud.toml; edit if your box differs.
-# The ensemble teacher games and grp.pth of the main cloud run are reused.
-#
-#   C=hikari/cloud/config.light.toml
-#   python -m hikari -c $C eval --ckpt mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth \
-#       --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 250            # smoke test
-#   python -m hikari -c $C bc                                                     # -> runs/light/bc_ema.pth
-#   python -m hikari -c $C eval --ckpt /root/data/hikari/runs/light/bc_ema.pth \
+#   C=hikari/cloud/config.throne.toml
+#   mkdir -p /root/data/hikari/runs/throne
+#   cp /root/data/hikari/runs/hikari/bc.pth /root/data/hikari/runs/throne/bc.pth   # ensemble-distilled start
+#   python -m hikari -c $C eval --ckpt /root/data/hikari/runs/throne/bc.pth \
 #       --opponent mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth --seeds 1000
 #   python -m hikari -c $C selfplay                                               # PPO, resumable
-#   python -m hikari.export_mortal /root/data/hikari/runs/light/best.pth light_hikari.pth
 #
 # Each `eval` prints Throne and Tenhou pt with 95% CIs over walls.
 
 device = 'cuda:0'
-run_dir = '/root/data/hikari/runs/light'
+run_dir = '/root/data/hikari/runs/throne'
 amp = true                     # bf16 autocast
 ema_decay = 0.999              # eval / snapshots / best.pth use EMA weights
 compile = true                 # torch.compile for the learner (Linux)
 
 [init]
-mortal = '/root/data/hikari/models/model_v4_20240308_best_min.pth'   # student = the light model itself
+mortal = '/root/data/hikari/models/zeus.pth'     # replace with the round-robin winner
 q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [teachers]
@@ -45,7 +40,7 @@ q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unc
 
 [model]
 backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
-attn_after_blocks = []          # keep the plain 256x54 Mortal net (same size, exportable)
+attn_after_blocks = [8, 16, 24]  # zero-initialised tile attention blocks (+7.9M params), warm start unchanged
 attn_heads = 8
 attn_mlp_ratio = 2
 
@@ -73,7 +68,7 @@ grp_state_file = '/root/data/hikari/runs/hikari/grp.pth'
 pts = [6.0, 3.0, -3.0, -6.0]    # Throne placement points / 15
 
 [optim]
-lr = 5e-5                      # student is weaker than the teachers: a bit more than the zeus run
+lr = 2e-5                      # distillation from an already strong init: small lr
 selfplay_lr = 5e-6
 weight_decay = 0.01
 max_grad_norm = 1.0
@@ -138,8 +133,8 @@ batch_buckets = true           # pad inference batches to 32/64/128/... sizes
 compile_inference = true       # torch.compile + CUDA graphs for the actors
 actor_devices = 'auto'         # every visible GPU runs arenas; learner on `device`
 [selfplay.external_opponents]
-# The light model is the yardstick: kept OUT of the training opponents (as zeus
-# is for the full-size run). Stronger, bigger models are fine to train against.
+# The light model is the yardstick and stays OUT of training. zeus is not the
+# yardstick here, so it is a training opponent too.
 zeus = '/root/data/hikari/models/zeus.pth'
 Throne_v1 = '/root/data/hikari/models/Throne_v1.pth'
 Throne_v2 = '/root/data/hikari/models/Throne_v2.pth'
@@ -160,10 +155,7 @@ target = 2.41
 confirm_seeds = 3000           # 12,000 fresh duplicate hanchans before target_met_<iter>.pth
 monitor_seeds = 500
 [eval.extra_opponents]
-# veto only on a held-out model the run never trains against. Not zeus: the
-# light model itself is significantly weaker than zeus, so early candidates
-# would be vetoed for no reason.
-Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'
+Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out, never trained against
 [eval.monitor_opponents]
 zeus = 'mortal:/root/data/hikari/models/zeus.pth'   # +6..8 Throne pt over zeus counts too
 
