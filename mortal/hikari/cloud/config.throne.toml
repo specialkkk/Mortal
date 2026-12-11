@@ -11,13 +11,14 @@
 # Reference (4,000 duplicate hanchans vs 3x light, Throne pt):
 #   zeus +3.9 [1.9, 6.0], Lance_v3 +3.6, Hikari iter 10 +2.9; light vs 3x zeus -3.0.
 #
-# Same network and start as the main cloud run (zeus init + tile attention,
-# ensemble distilled by `bc` with config.cloud.toml), then PPO self-play with a
-# Throne-shaped reward.
+# zeus is the base (the user likes its style): start from zeus itself (tile
+# attention blocks are zero-initialised, so the start plays exactly like zeus),
+# no bc, PPO self-play with a Throne-shaped reward, KL-anchored to zeus with a
+# floor so the style stays.
 #
 #   C=hikari/cloud/config.throne.toml
 #   mkdir -p /root/data/hikari/runs/throne
-#   cp /root/data/hikari/runs/hikari/bc.pth /root/data/hikari/runs/throne/bc.pth   # ensemble-distilled start
+#   (no bc.pth in runs/throne: selfplay then starts from [init].mortal = zeus)
 #   python -m hikari -c $C selfplay                                               # PPO, resumable
 # Final external test only (fresh walls, not used for any decision):
 #   python -m hikari -c $C eval --ckpt /root/data/hikari/runs/throne/best.pth \
@@ -36,12 +37,10 @@ mortal = '/root/data/hikari/models/zeus.pth'     # replace with the round-robin 
 q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [teachers]
-files = [
-    '/root/data/hikari/models/zeus.pth',
-    '/root/data/hikari/models/Throne_v2.pth',
-    '/root/data/hikari/models/Lance_v3.pth',
-]
-q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
+# zeus only: the user likes zeus's style. No bc / ensemble distillation; the
+# teacher is just the KL anchor that keeps the policy close to zeus.
+files = ['/root/data/hikari/models/zeus.pth']
+q_temperature = 0.25
 
 [model]
 backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
@@ -94,8 +93,9 @@ entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * 
 entropy_beta = 2e-2            # laptop run: at 5e-3 the penalty grew ~0.0013/iteration, too slow to stop entropy 0.44 -> 0.57
 entropy_weight_min = -0.02     # two-sided: allow an entropy penalty to hold the target
 entropy_weight_max = 0.02
-anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
-anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
+anchor_kl_weight = 0.1         # stay near zeus
+anchor_kl_decay = 0.995        # slower decay: keep zeus's style
+anchor_kl_min = 0.03           # never drop below this pull toward zeus
 value_weight = 0.5
 rank_weight = 0.1
 critic_weight = 0.5

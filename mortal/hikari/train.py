@@ -857,6 +857,8 @@ def run_selfplay(cfg, iterations=None):
             actor.train()
         meter = Meter()
         anchor_w = lw.get('anchor_kl_weight', 0) * (lw.get('anchor_kl_decay', 1.0) ** it)
+        # floor: keep a permanent pull toward the anchor (e.g. to keep zeus's style)
+        anchor_w = max(anchor_w, lw.get('anchor_kl_min', 0.0)) if anchor_w > 0 else anchor_w
         for batch in loader:
             obs, inv, actions, masks, rewards, ranks = to_device(batch, device)
             with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
