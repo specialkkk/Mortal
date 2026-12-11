@@ -137,3 +137,22 @@ def test_target_confirmed_only_on_fresh_walls(monkeypatch):
     assert seen['seeds'] == 3000 and seen['seed_start'] == train.CONFIRM_START
     assert train.CONFIRM_START >= 100000 + 1000 * 10   # beyond any panel / acceptance range in use
     assert train.verdict(_summary(None, 2.485, (2.46, 2.499)), 2.48) == 'STRONGER (significant)'
+
+
+def test_monitor_opponents_always_played_never_block(monkeypatch):
+    monkeypatch.setattr(train, 'gated_eval', lambda *a, **k: _summary('drop'))
+    seen = []
+
+    def fake_eval(net, kind, p, seeds, device, log_dir, **k):
+        seen.append((p, seeds))
+        return _summary(None, 2.6, (2.55, 2.65))   # significantly weaker
+    monkeypatch.setattr(train, 'evaluate', fake_eval)
+    ev = {'opponent': 'mortal:zeus', 'extra_opponents': {'Aegis': 'mortal:aegis'},
+          'monitor_opponents': {'Lance': 'mortal:lance'}, 'monitor_seeds': 7}
+    s, promote, extras = train.promotion_eval(None, ev, 'cpu', '/tmp', {'1_0': [0.0]})
+    assert seen == [('lance', 7)] and set(extras) == {'Lance'} and s['decision'] == 'drop'
+    # with a promotion the monitor result does not veto it
+    monkeypatch.setattr(train, 'gated_eval', lambda *a, **k: _summary('promote'))
+    monkeypatch.setattr(train, 'evaluate', lambda net, kind, p, *a, **k:
+                        _summary(None, 2.6, (2.55, 2.65)) if p == 'lance' else _summary(None, 2.5, (2.45, 2.55)))
+    assert train.promotion_eval(None, ev, 'cpu', '/tmp', None)[1]
