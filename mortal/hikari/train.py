@@ -1036,6 +1036,36 @@ def run_selfplay(cfg, iterations=None):
 
 # --------------------------------------------------------------------------
 
+def rollback(cfg, src):
+    """Put the weights of ``src`` (e.g. best.pth, saved with the EMA/play
+    weights) back into the run's latest.pth and keep the iteration counter and
+    seed cursor, so self-play resumes from the better policy on new walls.
+    The optimizer state, lr and entropy weight are reset; the old latest.pth
+    is kept as latest_before_rollback_<iter>.pth."""
+    run_dir = cfg['run_dir']
+    latest = path.join(run_dir, 'latest.pth')
+    if not path.isabs(src) and not path.exists(src):
+        src = path.join(run_dir, src)
+    state = torch.load(latest, weights_only=True, map_location='cpu')
+    good = torch.load(src, weights_only=True, map_location='cpu')
+    backup = path.join(run_dir, f'latest_before_rollback_{state["iteration"]:06d}.pth')
+    shutil.copyfile(latest, backup)
+    state['net'] = good['net']
+    if good.get('critic') is not None:
+        state['critic'] = good['critic']
+    if state.get('ema') is not None:
+        state['ema'] = good['net']
+    for k in ('optimizer', 'lr', 'ent_w'):
+        state.pop(k, None)
+    state['rolled_back_from'] = {'file': src, 'iteration': good.get('iteration'), 'at_iteration': state['iteration']}
+    tmp = latest + '.tmp'
+    torch.save(state, tmp)
+    os.replace(tmp, latest)
+    log.info(f'latest.pth (iteration {state["iteration"]}) now holds the weights of {src} '
+             f'(iteration {good.get("iteration")}); previous state kept in {backup}')
+    return state['iteration']
+
+
 DEFAULTS = {
     'device': 'cuda:0' if torch.cuda.is_available() else 'cpu',
     'run_dir': 'runs/hikari',
@@ -1075,6 +1105,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('bc')
     sp = sub.add_parser('selfplay'); sp.add_argument('--iterations', type=int)
+    rb = sub.add_parser('rollback', help='resume self-play from an earlier checkpoint (e.g. best.pth)')
+    rb.add_argument('src', nargs='?', default='best.pth')
     gp = sub.add_parser('train-grp', help='train the GRP reward model on mjai logs (e.g. teacher games)')
     gp.add_argument('globs', nargs='+')
     gp.add_argument('--out', required=True)
@@ -1124,6 +1156,8 @@ def main(argv=None):
         gen_teacher_games(cfg, args.teacher, args.seeds, args.out)
     elif args.cmd == 'selfplay':
         run_selfplay(cfg, args.iterations)
+    elif args.cmd == 'rollback':
+        rollback(cfg, args.src)
     elif args.cmd == 'compare':
         compare(cfg, args.a, args.b, args.opponent, args.seeds, args.chunk, args.log_dir)
     else:

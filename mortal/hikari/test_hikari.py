@@ -332,9 +332,17 @@ def test_small_actor_big_learner(tmp_path):
     assert run_selfplay(cfg, iterations=1) == 4  # resume restores the actor
     # per-iteration trust region: a tiny kl_stop stops the policy update early
     cfg['selfplay']['kl_stop'] = 1e-12
+    cfg['loss'].update(policy_loss='ppo', ratio_clip=0.2)   # the PPO path of selfplay
     assert run_selfplay(cfg, iterations=1) == 5
     last = json.loads(open(tmp_path / 'metrics.jsonl').readlines()[-1])
     assert last['policy_early_stop'] and 'iter_kl' in last
+    # rollback to an earlier snapshot keeps the iteration counter and resumes
+    from hikari.train import rollback
+    snaps = sorted((tmp_path / 'snapshots').glob('*.pth'))
+    assert rollback(cfg, str(snaps[0])) == 5
+    assert torch.load(tmp_path / 'latest.pth', weights_only=True)['rolled_back_from']['at_iteration'] == 5
+    assert list(tmp_path.glob('latest_before_rollback_*.pth'))
+    assert run_selfplay(cfg, iterations=1) == 6
     # bc also trains the actor and selfplay picks it up
     from hikari.train import run_bc
     cfg2 = _tiny_cfg(tmp_path / 'b')

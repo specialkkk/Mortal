@@ -74,13 +74,17 @@ warmup_steps = 500
 new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x faster than the inherited ResNet
 
 [loss]
-policy_loss = 'ach'
-ratio_clip = 0.5
+# PPO for warm starts from a sharp Mortal policy. With ACH the laptop run kept
+# spreading (entropy 0.13 -> 0.57 over 20 iterations, eval 2.512 -> 2.531):
+# 1/pi_old-weighted updates on rare actions random-walk between the +-logit
+# gates and pull the logits together. 'ach' stays available (ratio_clip 0.5).
+policy_loss = 'ppo'
+ratio_clip = 0.2
 logit_threshold = 10.0         # warm-started Mortal logits (Q/T) sit above 6 for the top action; 6 gated its positive updates only, so the policy flattened (entropy 0.13 -> 0.89 in one iteration)
 max_is_weight = 10.0           # cap 1/pi_old: noisy positive advantages on rare actions otherwise dominate
 entropy_weight = 5e-4
 entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
-entropy_beta = 5e-3            # laptop run: entropy 0.26 -> 0.41 over 4 iterations past the 0.25 target with beta 5e-4
+entropy_beta = 2e-2            # laptop run: at 5e-3 the penalty grew ~0.0013/iteration, too slow to stop entropy 0.44 -> 0.57
 entropy_weight_min = -0.02     # two-sided: allow an entropy penalty to hold the target
 entropy_weight_max = 0.02
 # End-of-training entropy anneal (hongdp/LLM_Mahjong: +0.68 pp, offence only).
