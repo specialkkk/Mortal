@@ -1,0 +1,184 @@
+# Model 1: the LIGHTWEIGHT model (same size as model_v4_20240308_best_min,
+# Mortal v4 256 ch x 54 blocks, ~0.55x zeus compute per position).
+# Goal: beat 3x model_v4_20240308_best_min by +6..8 pt per hanchan in Throne
+# placement points (90/45/-45/-90); Tenhou points (90/45/0/-135) come next.
+# Reference (light_eval, 4,000 duplicate hanchans each, Throne pt):
+#   zeus +3.9 [1.9, 6.0], Lance_v3 +3.6, Hikari iter 10 +2.9, light vs 3x zeus -3.0.
+#
+# Plan: warm start from the light model itself, distil the zeus + Throne_v2 +
+# Lance_v3 ensemble into it (soft targets on ensemble teacher games), then PPO
+# self-play with a Throne-shaped reward, promoted by Throne pt vs 3x light.
+# No tile-attention blocks: the result stays a plain Mortal 256x54 network and
+# `python -m hikari.export_mortal` turns it into a normal Mortal checkpoint.
+#
+# Paths: /root/data/hikari as in config.cloud.toml; edit if your box differs.
+# The ensemble teacher games and grp.pth of the main cloud run are reused.
+#
+#   C=hikari/cloud/config.light.toml
+#   python -m hikari -c $C eval --ckpt mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth \
+#       --opponent mortal:/root/data/hikari/models/zeus.pth --seeds 250            # smoke test
+#   python -m hikari -c $C bc                                                     # -> runs/light/bc_ema.pth
+#   python -m hikari -c $C eval --ckpt /root/data/hikari/runs/light/bc_ema.pth \
+#       --opponent mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth --seeds 1000
+#   python -m hikari -c $C selfplay                                               # PPO, resumable
+#   python -m hikari.export_mortal /root/data/hikari/runs/light/best.pth light_hikari.pth
+#
+# Each `eval` prints Throne and Tenhou pt with 95% CIs over walls.
+
+device = 'cuda:0'
+run_dir = '/root/data/hikari/runs/light'
+amp = true                     # bf16 autocast
+ema_decay = 0.999              # eval / snapshots / best.pth use EMA weights
+compile = true                 # torch.compile for the learner (Linux)
+
+[init]
+mortal = '/root/data/hikari/models/model_v4_20240308_best_min.pth'   # student = the light model itself
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
+
+[teachers]
+files = [
+    '/root/data/hikari/models/zeus.pth',
+    '/root/data/hikari/models/Throne_v2.pth',
+    '/root/data/hikari/models/Lance_v3.pth',
+]
+q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
+
+[model]
+backbone = 'mortal'            # conv_channels / num_blocks are read from [init].mortal
+attn_after_blocks = []          # keep the plain 256x54 Mortal net (same size, exportable)
+attn_heads = 8
+attn_mlp_ratio = 2
+
+[actor]                        # small network plays the self-play games, the big learner learns
+enabled = true                 # false = the learner plays its own games (on-policy, ~3-6x slower)
+backbone = 'mortal'            # 256 ch x 12 blocks: ~1/8 of the learner's compute per position
+conv_channels = 256
+num_blocks = 12
+freeze_bn = false
+lr = 3e-4
+warmup_iters = 3               # first iterations are played by the learner while the actor is distilled
+rho_bar = 1.0                  # V-trace truncation of pi_learner / pi_actor
+distill_weight = 1.0
+
+[critic]
+dim = 192
+depth = 4
+heads = 6
+
+[reward]
+# GRP trained on the teacher games (train-grp above), or a Mortal GRP checkpoint.
+grp_state_file = '/root/data/hikari/runs/hikari/grp.pth'
+# Tenhou Houou-like placement points (+90/+45/0/-135 scaled): strongly avoid 4th,
+# which is what stable dan measures. Mortal's default [6,4,2,0] treats all gaps equally.
+pts = [6.0, 3.0, -3.0, -6.0]    # Throne placement points / 15
+
+[optim]
+lr = 5e-5                      # student is weaker than the teachers: a bit more than the zeus run
+selfplay_lr = 5e-6
+weight_decay = 0.01
+max_grad_norm = 1.0
+warmup_steps = 500
+new_param_lr_mult = 10         # heads, attention blocks and critic learn 10x faster than the inherited ResNet
+
+[loss]
+# PPO for warm starts from a sharp Mortal policy. With ACH the laptop run kept
+# spreading (entropy 0.13 -> 0.57 over 20 iterations, eval 2.512 -> 2.531):
+# 1/pi_old-weighted updates on rare actions random-walk between the +-logit
+# gates and pull the logits together. 'ach' stays available (ratio_clip 0.5).
+policy_loss = 'ppo'
+ratio_clip = 0.2
+logit_threshold = 10.0         # warm-started Mortal logits (Q/T) sit above 6 for the top action; 6 gated its positive updates only, so the policy flattened (entropy 0.13 -> 0.89 in one iteration)
+max_is_weight = 10.0           # cap 1/pi_old: noisy positive advantages on rare actions otherwise dominate
+entropy_weight = 5e-4
+entropy_target = 0.25          # Suphx-style adaptive entropy: weight += beta * (target - entropy)
+entropy_beta = 2e-2            # laptop run: at 5e-3 the penalty grew ~0.0013/iteration, too slow to stop entropy 0.44 -> 0.57
+entropy_weight_min = -0.02     # two-sided: allow an entropy penalty to hold the target
+entropy_weight_max = 0.02
+anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
+anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
+value_weight = 0.5
+rank_weight = 0.1
+critic_weight = 0.5
+hand_weight = 0.05
+tenpai_weight = 0.1
+wait_weight = 0.1
+
+[bc]
+globs = ['/root/data/hikari/runs/teacher_games/*.json.gz']
+trust_seed = true
+soft_targets = true            # match the teacher ensemble's distribution
+batch_size = 512
+epochs = 2
+num_workers = 4
+file_batch_size = 20
+log_every = 100
+save_every = 2000
+
+[selfplay]
+seeds_per_iter = 500           # 2,000 hanchans per iteration
+batch_size = 512               # 24 GB cards (4090/4090D); 1024 for 32 GB+
+temperature = 1.0
+self_play_prob = 0.8           # other 20%: your models + past snapshots (PFSP); those are big nets, so slower
+critic_warmup_iters = 5
+kl_target = 0.01
+kl_stop = 0.03                 # per-iteration trust region: stop the policy update once KL(pi_old || pi) > kl_stop
+min_lr = 2e-8                  # the early-stop rule halves lr until one iteration of updates fits in kl_stop
+max_lr = 3e-5
+snapshot_every = 10
+max_snapshots = 20
+num_workers = 0               # data is loaded in-process (rayon, all cores) so the sp cache is shared
+# throughput (see README section 9)
+sp_cache = true                # reuse v4 single-player EV tables between playing and training
+sp_cache_entries = 1000000     # ~150 entries per hanchan, a few KB each
+pipeline = true                # play iteration k+1 while learning on iteration k
+gen_threads = 'auto'           # = one arena per GPU; Rust uses every CPU core inside it
+skip_forced = true             # no learner step on single-legal-action positions
+train_fraction = 0.5           # learner sees a random half of the positions (GPU-bound)
+batch_buckets = true           # pad inference batches to 32/64/128/... sizes
+compile_inference = true       # torch.compile + CUDA graphs for the actors
+actor_devices = 'auto'         # every visible GPU runs arenas; learner on `device`
+[selfplay.external_opponents]
+# The light model is the yardstick: kept OUT of the training opponents (as zeus
+# is for the full-size run). Stronger, bigger models are fine to train against.
+zeus = '/root/data/hikari/models/zeus.pth'
+Throne_v1 = '/root/data/hikari/models/Throne_v1.pth'
+Throne_v2 = '/root/data/hikari/models/Throne_v2.pth'
+Lance_v3 = '/root/data/hikari/models/Lance_v3.pth'
+
+[eval]
+every = 10
+opponent = 'mortal:/root/data/hikari/models/model_v4_20240308_best_min.pth'
+seeds = 1000                   # 4,000 duplicate hanchans on the same fixed walls every time
+chunk_seeds = 250
+futility_z = 2.0
+promote_z = 1.0
+min_walls = 250
+pts = [90, 45, -45, -90]       # Throne placement points: Model 1's objective
+extra_seeds = 250
+# +6 Throne pt vs 3x light is about avg rank 2.41 (zeus: 2.442 <-> +3.9)
+target = 2.41
+confirm_seeds = 3000           # 12,000 fresh duplicate hanchans before target_met_<iter>.pth
+monitor_seeds = 500
+[eval.extra_opponents]
+# veto only on a held-out model the run never trains against. Not zeus: the
+# light model itself is significantly weaker than zeus, so early candidates
+# would be vetoed for no reason.
+Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'
+[eval.monitor_opponents]
+zeus = 'mortal:/root/data/hikari/models/zeus.pth'   # +6..8 Throne pt over zeus counts too
+
+[prism]
+rollouts = 8
+top_k = 3
+discards = 'danger'            # riichi / calls always; discards only when an opponent is in riichi
+tau = 0.5                      # GRP placement utility [6, 3, 0, -9] = Tenhou points / 15
+lr = 1e-5
+anchor_kl = 0.1
+games = 64
+
+# Read by `python -m hikari -c <this file> search-eval ...`.
+[search]
+worlds = 16
+top_k = 3
+discards = 'danger'
+belief = 'uniform'             # switch to 'model' once the belief heads are trained (after bc / selfplay)
