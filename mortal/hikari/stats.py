@@ -10,6 +10,7 @@ import math
 import numpy as np
 
 TENHOU_PTS = (90, 45, 0, -135)
+THRONE_PTS = (90, 45, -45, -90)
 
 
 def summarize(rank_counts, per_game_ranks=None):
@@ -32,6 +33,8 @@ def summarize(rank_counts, per_game_ranks=None):
         'avg_rank': avg_rank,
         'avg_rank_ci95': (avg_rank - 1.96 * se_rank, avg_rank + 1.96 * se_rank),
         'avg_pt': pt,
+        # Throne room scoring (90/45/-45/-90), used for the light-model target
+        'avg_pt_throne': float((p * np.asarray(THRONE_PTS)).sum()),
         'stable_dan': stable_dan(p),
     }
     return out
@@ -49,5 +52,5 @@ def format_summary(s):
     rates = ' '.join(f'{x:.3f}' for x in s['rank_rates'])
     return (
         f"games={s['games']} rank_rates=[{rates}] avg_rank={s['avg_rank']:.4f} "
-        f"(95% CI {lo:.4f}..{hi:.4f}) avg_pt={s['avg_pt']:.2f} stable_dan={s['stable_dan']:.2f}"
+        f"(95% CI {lo:.4f}..{hi:.4f}) avg_pt={s['avg_pt']:.2f} (throne {s.get('avg_pt_throne', float('nan')):.2f}) stable_dan={s['stable_dan']:.2f}"
     )
