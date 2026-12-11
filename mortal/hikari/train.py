@@ -630,7 +630,7 @@ def compare(cfg, a, b, opponent, seeds, chunk, log_dir):
     same walls; ``b`` plays the full panel, ``a`` stops as soon as the paired
     difference is clear (either way) after 200 walls."""
     device = torch.device(cfg['device'])
-    load = lambda spec: spec if spec.startswith(('mortal:', 'hikari:')) else load_net(spec, device)[0]
+    load = lambda spec: spec if spec.startswith(('mortal:', 'hikari:', 'ensemble:')) else load_net(spec, device)[0]
     ev = {'seeds': seeds, 'chunk_seeds': chunk, 'gate': True, 'futility_z': 2.0, 'promote_z': 2.0,
           'early_promote_z': 2.5, 'min_walls': min(200, seeds)}
     sb = gated_eval(load(b), opponent, dict(ev, gate=False), device, path.join(log_dir, 'b'), seed_key=HELDOUT_KEY)
