@@ -65,10 +65,12 @@ python -m hikari.search_eval --ckpt runs/hikari_4090/best.pth --seeds 50 --devic
 
 ## 已知限制和下一步
 
-* **信念头要训练过才有用**：从 Mortal 直接继承的网络信念头是随机的，评测时请用 `--belief uniform`
+* **信念头要训练过才有用**：从 Mortal 直接继承的网络信念头是随机的，评测时请用 `--belief uniform`，
+  或者先按 `BELIEF.md` 用 `hikari.belief_train` 训练信念头（主干冻结，策略不变）
   （此时就是带规则约束的 PIMC）。BC / 自对弈之后再用 `--belief model`。
 * **rollout 里对手也用自己的策略**（自我模型）。对其它 AI 实战时这是近似。
 * **延迟**：完整 rollout 平均要走约 50–100 步；每步的开销是 1 次批量前向 + 全部棋盘的观测编码。
-  `max_depth` 可以在若干步后改用价值头估值（需要训练过的价值头 + GRP 收益），能把延迟降一个数量级。
+  `--max-depth 8/16` 在若干步后改用价值头或神谕 critic（`--cutoff critic`）估值，CPU 上实测快 6–8 倍；
+  需要 `belief_train` 训练过的 checkpoint（里面记录了价值目标，量纲自动换算），见 `BELIEF.md`。
 * 每个决策都搜一遍很贵，所以默认只在关键决策、并且策略不确定时搜索。
 * 同一套机器可以直接用来生成「反事实 rollout 标签」（Epsilon-Prism 的做法）作为训练目标。

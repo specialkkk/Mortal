@@ -123,7 +123,8 @@ def mean_ci(xs):
     return float(xs.mean()), float(1.96 * xs.std(ddof=1) / math.sqrt(len(xs)))
 
 
-def duplicate_eval(net, cfg: SearchConfig, seeds, *, device, length=8, seed_key=0x5EA2C4, out=None, utility=None):
+def duplicate_eval(net, cfg: SearchConfig, seeds, *, device, length=8, seed_key=0x5EA2C4, out=None, utility=None,
+                   critic=None):
     pts = [90, 45, 0, -135]
     base_agent = PolicyAgent(net, device, cfg.version, amp=cfg.amp)
     rows, decisions = [], []
@@ -133,7 +134,8 @@ def duplicate_eval(net, cfg: SearchConfig, seeds, *, device, length=8, seed_key=
         base_scores = play_game(seed, [base_agent] * 4, length=length)
         base_ranks = rank_of(base_scores)
         for seat in range(4):
-            searcher = Searcher(net, cfg, device=device, utility=utility, seed=hash((s, seat)) & 0xFFFFFFFF)
+            searcher = Searcher(net, cfg, device=device, utility=utility, seed=hash((s, seat)) & 0xFFFFFFFF,
+                                critic=critic)
             agents = [base_agent] * 4
             agents[seat] = SearchAgent(searcher, cfg.version)
 
@@ -188,16 +190,24 @@ def duplicate_eval(net, cfg: SearchConfig, seeds, *, device, length=8, seed_key=
 
 
 def load_policy(args, device):
-    from hikari.model import HikariNet, init_from_mortal, mortal_net_config
+    """Returns (net, critic or None, value_target or None)."""
+    from hikari.model import HikariNet, OracleCritic, init_from_mortal, mortal_net_config
     if args.ckpt:
         from hikari.train import load_net
-        net, _ = load_net(args.ckpt, device)
-    elif args.mortal:
+        net, state = load_net(args.ckpt, device)
+        if state.get('ema'):
+            net.load_state_dict(state['ema'])
+        critic = None
+        if state.get('critic') is not None and state.get('critic_config'):
+            critic = OracleCritic(**state['critic_config'])
+            critic.load_state_dict(state['critic'])
+            critic = critic.to(device).eval()
+        return net.to(device).eval(), critic, state.get('value_target')
+    if args.mortal:
         net = HikariNet(**mortal_net_config(args.mortal))
         init_from_mortal(net, args.mortal)
-    else:
-        raise SystemExit('need --ckpt or --mortal')
-    return net.to(device).eval()
+        return net.to(device).eval(), None, None
+    raise SystemExit('need --ckpt or --mortal')
 
 
 def main(argv=None):
@@ -215,7 +225,12 @@ def main(argv=None):
     ap.add_argument('--top-k', type=int, default=3)
     ap.add_argument('--trigger', type=float, default=0.95)
     ap.add_argument('--discards', default='danger', choices=['all', 'danger', 'none'])
-    ap.add_argument('--belief', default='model', choices=['model', 'uniform'])
+    ap.add_argument('--belief', default='model', choices=['model', 'expected', 'uniform'],
+                    help='model: count + wait belief sampler; expected: expected counts only; uniform: no belief')
+    ap.add_argument('--max-depth', type=int, default=0,
+                    help='cut rollouts after this many steps and score them with --cutoff (0 = play to the end)')
+    ap.add_argument('--cutoff', default='value', choices=['value', 'critic'])
+    ap.add_argument('--value-scale', type=float, help='override the automatic value -> utility scale')
     ap.add_argument('--lam', type=float, default=0.5)
     ap.add_argument('--world-batch', type=int, default=0, help='adaptive pruning batch; 0 = off (all worlds at once)')
     ap.add_argument('--min-prob', type=float, default=0.02, help='candidate must have at least this policy probability')
@@ -228,10 +243,10 @@ def main(argv=None):
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     device = torch.device(args.device)
     torch.set_grad_enabled(False)
-    net = load_policy(args, device)
+    net, critic, value_target = load_policy(args, device)
     cfg = SearchConfig(top_k=args.top_k, n_worlds=args.worlds, trigger_max_prob=args.trigger,
                        search_discards=args.discards, belief=args.belief, lam=args.lam, z=args.z, min_prob=args.min_prob, world_batch=args.world_batch or None,
-                       amp=device.type == 'cuda')
+                       amp=device.type == 'cuda', max_depth=args.max_depth or None, cutoff=args.cutoff)
     utility = None
     if args.grp:
         from model import GRP
@@ -240,8 +255,15 @@ def main(argv=None):
         grp = GRP(**st.get('network', {}))
         grp.load_state_dict(st['model'])
         utility = GrpUtility(grp, [float(x) for x in args.pts.split(',')])
+    if cfg.max_depth:
+        from hikari.search import ScoreUtility, value_scale_for
+        cfg.value_scale = args.value_scale if args.value_scale is not None else \
+            value_scale_for(value_target, utility or ScoreUtility())
+        if cfg.cutoff == 'critic' and critic is None:
+            raise SystemExit('--cutoff critic needs a checkpoint with a trained critic (hikari.belief_train)')
     seeds = range(args.seed_start, args.seed_start + args.seeds)
-    summary = duplicate_eval(net, cfg, seeds, device=device, length=args.length, out=args.out, utility=utility)
+    summary = duplicate_eval(net, cfg, seeds, device=device, length=args.length, out=args.out, utility=utility,
+                             critic=critic)
     print(json.dumps(summary, indent=1, ensure_ascii=False))
 
 

@@ -217,26 +217,60 @@ def _waits(hand37: List[int]) -> List[int]:
     return out
 
 
-def sample_general_hand(pool37, n, weights34, rng):
-    """``n`` tiles without replacement; a physical tile of kind k is picked with
-    probability proportional to ``weights34[k] / unseen copies of k`` (i.e. the
-    belief's expected count spread over the copies)."""
+def _remaining_expected(count_probs, held):
+    """E[(N_k - held_k)^+] for every kind k, from the belief head's count
+    distribution ``count_probs`` (34, 5) over N_k = 0..4."""
+    c = np.arange(5)[None, :]
+    return (count_probs * np.maximum(c - held[:, None], 0)).sum(-1)
+
+
+def sample_general_hand(pool37, n, weights34, rng, count_probs=None):
+    """``n`` tiles without replacement. Without ``count_probs`` a tile of kind
+    k is picked with probability proportional to ``weights34[k]`` (the belief's
+    expected count). With the belief head's per-tile count distribution
+    ``count_probs`` (34, 5), the weight of kind k after already holding c_k
+    copies is the *remaining* expected count E[(N_k - c_k)^+], so a tile the
+    belief puts at "exactly one copy" is rarely drawn twice and a tile it is
+    sure the opponent does not hold is (almost) never drawn."""
     hand = []
+    held = np.zeros(34, dtype=np.int64)
     for _ in range(n):
         kinds = to_kinds(pool37).astype(np.float64)
-        p = np.where(kinds > 0, weights34, 0.0)
+        w = weights34 if count_probs is None else _remaining_expected(count_probs, held) + 1e-4
+        p = np.where(kinds > 0, w, 0.0)
         if p.sum() <= 0:
             p = kinds
         k = rng.choice(34, p=p / p.sum())
         hand.append(_take_kind(pool37, k, rng))
+        held[k] += 1
     return hand
 
 
-def sample_tenpai_hand(pool37, n, weights34, rng, forbidden_waits=(), tries=64):
+def sample_tenpai_hand(pool37, n, weights34, rng, forbidden_waits=(), tries=64, wait_probs=None, n_cands=4):
     """A tenpai hand of ``n`` (= 13 - 3 * melds) tiles, built as a complete hand
     of n + 1 tiles (sets + pair, weighted by the belief) minus one tile, whose
     waits avoid ``forbidden_waits`` (tiles the player would have won on).
+    With the wait head's per-tile probabilities ``wait_probs`` (34,), up to
+    ``n_cands`` valid hands are drawn and one is kept with probability
+    proportional to the mean wait probability of its waits (a cheap
+    sampling-importance-resampling step towards the wait belief).
     Returns ``None`` if no such hand is found."""
+    if wait_probs is not None and n_cands > 1:
+        cands = []
+        budget = tries
+        while len(cands) < n_cands and budget > 0:
+            pool = pool37.copy()
+            h = sample_tenpai_hand(pool, n, weights34, rng, forbidden_waits, tries=min(budget, 16))
+            budget -= 16
+            if h is None:
+                continue
+            cands.append((h, pool, float(np.mean(wait_probs[_waits(h)]))))
+        if not cands:
+            return None
+        sc = np.array([c[2] for c in cands]) + 1e-6
+        h, pool, _ = cands[rng.choice(len(cands), p=sc / sc.sum())]
+        pool37[:] = pool
+        return h
     forbidden = set(forbidden_waits)
     n_sets = (n + 1 - 2) // 3
     w = np.maximum(weights34, 1e-3)
@@ -281,17 +315,23 @@ class Belief:
     probabilities, from HikariNet's belief heads or uniform."""
     expected: np.ndarray        # (3, 34)
     tenpai: np.ndarray          # (3,)
+    counts: Optional[np.ndarray] = None   # (3, 34, 5) P(opponent holds 0..4 copies)
+    waits: Optional[np.ndarray] = None    # (3, 34) P(tile is a wait | tenpai)
 
     @staticmethod
     def uniform():
         return Belief(np.ones((3, 34)), np.zeros(3))
 
     @staticmethod
-    def from_outputs(out: Dict[str, torch.Tensor], i=0):
+    def from_outputs(out: Dict[str, torch.Tensor], i=0, *, full=True):
+        """``full=False`` reproduces the old expected-count-only sampler."""
         hand = out['hand_logits'][i].float().softmax(-1)              # (3, 34, 5)
-        exp = (hand * torch.arange(5, dtype=hand.dtype)).sum(-1)
+        exp = (hand * torch.arange(5, dtype=hand.dtype, device=hand.device)).sum(-1)
         ten = out['tenpai_logits'][i].float().sigmoid()
-        return Belief(exp.cpu().numpy() + 1e-3, ten.cpu().numpy())
+        if not full:
+            return Belief(exp.cpu().numpy() + 1e-3, ten.cpu().numpy())
+        waits = out['wait_logits'][i].float().sigmoid()
+        return Belief(exp.cpu().numpy() + 1e-3, ten.cpu().numpy(), hand.cpu().numpy(), waits.cpu().numpy())
 
 
 def _assign_past_draws(ops, hand, rng):
@@ -353,9 +393,11 @@ def sample_world(hist: KyokuHistory, belief: Belief, rng, *, use_tenpai_head=Tru
             if riichi_at is not None:
                 for q in range(4):
                     forbidden |= {kind(t) for idx, t in hist.discards[q] if idx > riichi_at}
-            hand = sample_tenpai_hand(pool, n, exp, rng, forbidden)
+            hand = sample_tenpai_hand(pool, n, exp, rng, forbidden,
+                                      wait_probs=None if belief.waits is None else belief.waits[j - 1])
         if hand is None:
-            hand = sample_general_hand(pool, n, exp, rng)
+            hand = sample_general_hand(pool, n, exp, rng,
+                                       count_probs=None if belief.counts is None else belief.counts[j - 1])
         hands[p] = hand
     haipai = [None] * 4
     haipai[me] = [TILE_ID[t] for t in hist.start['tehais'][me]]
@@ -470,6 +512,25 @@ class GrpUtility:
         return self.expected_pts(after, me) - self.expected_pts(before, me)
 
 
+def value_scale_for(value_target: Optional[dict], utility) -> float:
+    """Factor that puts the value head / critic (trained on ``value_target``,
+    as recorded by ``belief_train``) on the scale of the search ``utility``.
+    Raises if the two measure different things."""
+    if value_target is None:
+        raise ValueError('checkpoint has no value_target: train the heads with hikari.belief_train '
+                         '(or pass value_scale explicitly)')
+    if isinstance(utility, GrpUtility):
+        if value_target.get('kind') != 'grp':
+            raise ValueError('value head predicts score deltas but the utility is GRP placement points')
+        pts = [float(x) for x in utility.pts.tolist()]
+        if [float(x) for x in value_target['pts']] != pts:
+            raise ValueError(f'value head trained with pts {value_target["pts"]}, utility uses {pts}')
+        return 1.0
+    if value_target.get('kind') != 'score':
+        raise ValueError('value head predicts GRP placement points: use GrpUtility with the same GRP / pts')
+    return value_target.get('unit', 10000) / 1000.0     # ScoreUtility counts thousands of points
+
+
 # -------------------------------------------------------------- searcher ---
 
 @dataclass
@@ -485,7 +546,7 @@ class SearchConfig:
     z: float = 1.0                 # required paired improvement, in standard errors
     rollout_temperature: float = 1.0
     rollout_greedy: bool = False
-    belief: str = 'model'          # 'model' (belief heads) | 'uniform'
+    belief: str = 'model'          # 'model' (count + wait sampler) | 'expected' (old: expected counts only) | 'uniform'
     max_world_tries: int = 3       # sampling attempts per world before giving up
     world_batch: Optional[int] = None  # adaptive (off by default): roll out this many worlds at a time and
     min_worlds: int = 8            # ... after min_worlds, drop candidates whose optimistic
@@ -497,6 +558,16 @@ class SearchConfig:
     # a trained Hikari checkpoint together with GrpUtility (the value head
     # predicts the GRP kyoku reward). None = play every rollout to the end.
     max_depth: Optional[int] = None
+    # What scores a cut-off rollout: 'value' = the value head on ``me``'s own
+    # observation; 'critic' = the oracle critic, which sees the whole sampled
+    # world (opponent hands, wall) -- in a determinised rollout that hidden
+    # state is known, so the perfect-information value is the better estimate.
+    cutoff: str = 'value'
+    # utility = value_scale * network value. The value head / critic predict
+    # the training reward: GRP placement-point deltas (scale 1 with
+    # GrpUtility and the same pts) or score deltas in 10k points (scale 10
+    # with ScoreUtility, which counts 1k points). See ``value_scale_for``.
+    value_scale: float = 1.0
 
 
 @dataclass
@@ -516,8 +587,9 @@ class SearchResult:
 
 
 class Searcher:
-    def __init__(self, net, cfg: SearchConfig = None, *, device=None, utility=None, seed=0):
+    def __init__(self, net, cfg: SearchConfig = None, *, device=None, utility=None, seed=0, critic=None):
         self.net = net.eval()
+        self.critic = critic.eval() if critic is not None else None
         self.cfg = cfg or SearchConfig()
         self.device = device or next(net.parameters()).device
         self.utility = utility or ScoreUtility()
@@ -559,7 +631,7 @@ class Searcher:
         t0 = time.perf_counter()
         cfg = self.cfg
         mask = np.asarray(mask, dtype=bool)
-        out = self._forward(np.asarray(obs)[None], mask[None], with_aux=cfg.belief == 'model')
+        out = self._forward(np.asarray(obs)[None], mask[None], with_aux=cfg.belief in ('model', 'expected'))
         logits = out['logits'][0].float()
         probs = logits.softmax(-1).cpu().numpy()
         policy_action = int(probs.argmax())
@@ -577,7 +649,8 @@ class Searcher:
             res.latency = time.perf_counter() - t0
             return res
 
-        belief = Belief.from_outputs(out) if cfg.belief == 'model' else Belief.uniform()
+        belief = (Belief.from_outputs(out, full=cfg.belief == 'model') if cfg.belief in ('model', 'expected')
+                  else Belief.uniform())
         K = len(cands)
         base = cands.index(policy_action)
         logp = np.log(np.maximum(probs[cands], 1e-8))
@@ -655,6 +728,20 @@ class Searcher:
         return res
 
     # -- rollouts ---------------------------------------------------------
+    @torch.inference_mode()
+    def _cutoff_values(self, boards, me):
+        cfg = self.cfg
+        obs_b, mask_b = SearchBoard.encode_batch(boards, [me] * len(boards), cfg.version)
+        if cfg.cutoff == 'critic':
+            if self.critic is None:
+                raise ValueError("cutoff='critic' needs Searcher(critic=...)")
+            inv = np.stack([b.encode_oracle_obs(me, cfg.version) for b in boards])
+            o = torch.as_tensor(obs_b, device=self.device)
+            i = torch.as_tensor(inv, device=self.device)
+            with torch.autocast(self.device.type, enabled=cfg.amp):
+                return self.critic(o, i).float().cpu().numpy()
+        return self._forward(obs_b, mask_b, with_aux=True)['value'].float().cpu().numpy()
+
     def rollout(self, boards: List[SearchBoard], me: int, cands: List[int], ctx=None):
         """Plays every (world, candidate) to the end of the kyoku. All
         candidates of a world share the same rollout noise. Returns the
@@ -718,11 +805,10 @@ class Searcher:
                     nxt.append(i)
             live = nxt
             if live and cfg.max_depth is not None and steps >= cfg.max_depth:
-                obs_b, mask_b = SearchBoard.encode_batch([sims[i][2] for i in live], [me] * len(live), cfg.version)
-                v = self._forward(obs_b, mask_b, with_aux=True)['value'].float().cpu().numpy()
+                v = self._cutoff_values([sims[i][2] for i in live], me)
                 batches += 1
                 for i, val in zip(live, v):
                     w, k, _ = sims[i]
-                    utils[w, k] = float(val)
+                    utils[w, k] = float(val) * cfg.value_scale
                 live = []
         return utils, steps, batches
