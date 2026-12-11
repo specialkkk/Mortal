@@ -459,6 +459,7 @@ python -m hikari.supervise -c cfg.toml --expect "runs/teacher/**/*.json.gz" -- g
 | 启动前检测内存 | 可用内存不少于 `--min-free-ram-gb`（默认 4），每块 GPU 空闲显存不少于 `--min-free-vram-gb`（默认 2），不够就等，最多等 `--preflight-wait` 分钟，之后降一档再启动 |
 | 全程监控内存 | 每分钟把空闲内存、子进程常驻内存、GPU 显存写进 `memory.csv`；每轮的 `metrics.jsonl` 也记录 `mem_free_gb`、`mem_proc_gb`、`cuda_peak_alloc_gb`、`cuda_reserved_gb` |
 | 留出余量、自动降档 | `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，每个进程最多用 90% 显存（`cuda_memory_fraction` / `--memory-fraction`）；显存或内存不足失败（或空闲内存连续两次低于 `--critical-free-ram-gb`，抢在系统随机杀进程之前）时，先把 `batch_size` 乘 0.75，再降 `seeds_per_iter`，结果记在 `supervise_overrides.toml` 里，以后重启都沿用 |
+| 限制负载 | `--duty 0.5` 让子进程（连同它的子进程）按 `--duty-period` 秒一个周期轮流运行和暂停，任何命令都能限到约一半负载；`--cpu-threads N` 同时限制 Rust/OpenMP 线程数 |
 | 用完即释放 | 每轮结束释放本轮的对局、数据加载器、策略快照和最后一个 batch，然后 `gc.collect()` 加 `torch.cuda.empty_cache()` |
 
 日志：`supervise.log`（守护程序）、`train.log`（训练输出）、`memory.csv`、`effective_config.toml`（实际使用的配置）。停止：Linux 用 `kill $(cat supervisor.pid)`，守护程序会先停掉训练进程再退出；Windows 用 `taskkill /T /F /PID <supervisor.pid 里的进程号>`，`/T` 会连同训练进程一起结束。

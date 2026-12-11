@@ -30,6 +30,10 @@ and keeps it going without anyone watching:
   every minute, and free RAM below ``--critical-free-ram-gb`` on two checks in
   a row kills the child and restarts it one step down (before the OS kills
   something at random).
+* **load cap** (``--duty 0.5``): the child process tree is suspended and
+  resumed in turns (``--duty-period`` seconds per cycle), so the machine is
+  busy about ``duty`` of the time with any command; ``--cpu-threads`` caps
+  the Rust / OpenMP thread pools as well.
 * **check each step's output**: ``--expect GLOB`` (repeatable) must match at
   least one non-empty file after a successful exit, otherwise the step counts
   as failed (exit 4), so a chain like ``gen-teacher && train-grp && selfplay``
@@ -44,12 +48,13 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from os import path
 
 import toml
 
-from .memory import GB, describe, gpu_memory, process_rss, system_memory
+from .memory import GB, describe, gpu_memory, process_rss, psutil, system_memory
 
 OOM_PATTERNS = (
     'CUDA out of memory', 'OutOfMemoryError', 'MemoryError', 'CUBLAS_STATUS_ALLOC_FAILED',
@@ -120,6 +125,7 @@ def newest_mtime(paths):
 def kill_tree(proc):
     if proc.poll() is not None:
         return
+    _signal_tree(proc, suspend=False)
     try:
         if os.name == 'nt':
             subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], capture_output=True)
@@ -132,6 +138,67 @@ def kill_tree(proc):
     except (OSError, ProcessLookupError):
         pass
     proc.wait()
+
+
+def _tree(pid):
+    if psutil is None:
+        return None
+    try:
+        p = psutil.Process(pid)
+        return [p] + p.children(recursive=True)
+    except psutil.Error:
+        return []
+
+
+def _signal_tree(proc, suspend):
+    """Suspend / resume the child and its children."""
+    procs = _tree(proc.pid)
+    if procs is not None:
+        for q in procs:
+            try:
+                q.suspend() if suspend else q.resume()
+            except psutil.Error:
+                pass
+        return True
+    if os.name != 'nt':
+        try:
+            os.killpg(proc.pid, signal.SIGSTOP if suspend else signal.SIGCONT)
+            return True
+        except OSError:
+            return False
+    return False
+
+
+class DutyCycle:
+    """Run the child ``duty`` of each ``period`` seconds, pause it otherwise."""
+
+    def __init__(self, proc, duty, period, fh):
+        self.proc, self.duty, self.period = proc, max(0.05, duty), period
+        self._stop = threading.Event()
+        self.ok = _signal_tree(proc, suspend=False)
+        if not self.ok:
+            log('load cap unavailable here (install psutil); running at full load', fh)
+            return
+        log(f'load cap: running {self.duty:.0%} of every {period:g} s', fh)
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _run(self):
+        on, off = self.period * self.duty, self.period * (1 - self.duty)
+        while not self._stop.is_set() and self.proc.poll() is None:
+            if self._stop.wait(on):
+                break
+            if self.proc.poll() is not None:
+                break
+            _signal_tree(self.proc, suspend=True)
+            self._stop.wait(off)
+            _signal_tree(self.proc, suspend=False)
+
+    def stop(self):
+        if self.ok:
+            self._stop.set()
+            self.t.join(timeout=5)
+            _signal_tree(self.proc, suspend=False)
 
 
 def detach(argv, run_dir):
@@ -171,6 +238,9 @@ def main(argv=None):
     ap.add_argument('--min-free-vram-gb', type=float, default=2.0)
     ap.add_argument('--critical-free-ram-gb', type=float, default=1.5)
     ap.add_argument('--preflight-wait', type=float, default=30.0, help='minutes')
+    ap.add_argument('--duty', type=float, default=1.0, help='fraction of time the child may run (e.g. 0.5)')
+    ap.add_argument('--duty-period', type=float, default=20.0, help='seconds per run/pause cycle')
+    ap.add_argument('--cpu-threads', type=int, default=0, help='RAYON/OMP threads for the child (0 = all)')
     ap.add_argument('--expect', action='append', default=[], help='glob that must match a non-empty file after success')
     ap.add_argument('--backoff', type=float, default=30.0, help='seconds before the first restart (doubles, max 600)')
     ap.add_argument('--poll', type=float, default=30.0, help=argparse.SUPPRESS)
@@ -240,6 +310,9 @@ def main(argv=None):
             env = dict(os.environ, HIKARI_HEARTBEAT=heartbeat, PYTHONUNBUFFERED='1',
                        HIKARI_CUDA_MEMORY_FRACTION=str(frac if frac and frac > 0 else 0))
             env.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+            if a.cpu_threads > 0:
+                for k in ('RAYON_NUM_THREADS', 'OMP_NUM_THREADS', 'MKL_NUM_THREADS'):
+                    env[k] = str(a.cpu_threads)
             cmd = [sys.executable, '-m', a.child_module, '-c', eff_file, *child_args]
             log(f'start: {" ".join(child_args)} (overrides {overrides or "none"})', sup_log)
             start = time.time()
@@ -251,6 +324,7 @@ def main(argv=None):
                     kw['start_new_session'] = True
                 proc = subprocess.Popen(cmd, **kw)
                 hung = mem_kill = False
+                throttle = DutyCycle(proc, a.duty, a.duty_period, sup_log) if a.duty < 1 else None
                 low_count, last_mem = 0, 0.0
                 mem_csv = path.join(run_dir, 'memory.csv')
                 if not path.exists(mem_csv):
@@ -285,6 +359,8 @@ def main(argv=None):
                             f'(heartbeat {time.time() - alive:.0f} s ago); killing', sup_log)
                         kill_tree(proc)
                         hung = True
+            if throttle is not None:
+                throttle.stop()
             rc = proc.returncode
             with open(child_log_file, 'rb') as f:
                 f.seek(max(0, path.getsize(child_log_file) - 20000))

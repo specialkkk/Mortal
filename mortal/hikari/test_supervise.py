@@ -81,3 +81,23 @@ def test_supervisor_memory_guard(tmp_path, monkeypatch):
     assert 'memory before start' in log and 'memory critical' in log
     assert toml.load(run / 'supervise_overrides.toml') == {'selfplay': {'batch_size': 192}}
     assert len((run / 'memory.csv').read_text().splitlines()) >= 2
+
+
+def test_supervisor_duty_cycle(tmp_path, monkeypatch):
+    import time
+    run = tmp_path / 'run'
+    cfg = tmp_path / 'cfg.toml'
+    toml.dump({'run_dir': str(run)}, open(cfg, 'w'))
+    # 40 x 50 ms of work: ~2 s unthrottled, ~4 s at duty 0.5
+    mod = _stub(tmp_path, '''
+        import os, sys, time, toml
+        assert os.environ['RAYON_NUM_THREADS'] == '3'
+        for _ in range(40):
+            time.sleep(0.05)
+    ''')
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path))
+    t = time.time()
+    assert main(['-c', str(cfg), '--poll', '0.2', '--duty', '0.5', '--duty-period', '0.5', '--cpu-threads', '3',
+                 '--min-free-ram-gb', '0', '--min-free-vram-gb', '0', '--child-module', mod, '--', 'selfplay']) == 0
+    assert time.time() - t > 3.0
+    assert 'load cap: running 50%' in (run / 'supervise.log').read_text()
