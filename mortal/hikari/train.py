@@ -630,7 +630,7 @@ def compare(cfg, a, b, opponent, seeds, chunk, log_dir):
     same walls; ``b`` plays the full panel, ``a`` stops as soon as the paired
     difference is clear (either way) after 200 walls."""
     device = torch.device(cfg['device'])
-    load = lambda spec: spec if spec.startswith(('mortal:', 'hikari:')) else load_net(spec, device)[0]
+    load = lambda spec: spec if spec.startswith(('mortal:', 'hikari:', 'ensemble:')) else load_net(spec, device)[0]
     ev = {'seeds': seeds, 'chunk_seeds': chunk, 'gate': True, 'futility_z': 2.0, 'promote_z': 2.0,
           'early_promote_z': 2.5, 'min_walls': min(200, seeds)}
     sb = gated_eval(load(b), opponent, dict(ev, gate=False), device, path.join(log_dir, 'b'), seed_key=HELDOUT_KEY)
@@ -1136,7 +1136,7 @@ def main(argv=None):
     ga.add_argument('--log-dir', default='gauntlet_games')
     ga.add_argument('--target', type=float, default=None, help='avg rank goal vs the reference (default: [eval] target)')
     ev = sub.add_parser('eval')
-    ev.add_argument('--ckpt', required=True, help='hikari checkpoint, or mortal:/path')
+    ev.add_argument('--ckpt', required=True, help='hikari checkpoint, mortal:/path, or ensemble:/a.pth,/b.pth')
     ev.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path')
     ev.add_argument('--seeds', type=int, default=250, help='each seed = 4 hanchan')
     ev.add_argument('--log-dir', default='eval_games')
@@ -1144,8 +1144,8 @@ def main(argv=None):
                     help='play the promotion panel walls instead of the held-out acceptance walls')
     ev.add_argument('--target', type=float, default=None, help='avg rank goal (default: [eval] target), e.g. 2.48')
     cp = sub.add_parser('compare', help='paired comparison of two models on the same walls')
-    cp.add_argument('--a', required=True, help='hikari checkpoint, or mortal:/path')
-    cp.add_argument('--b', required=True, help='hikari checkpoint, or mortal:/path')
+    cp.add_argument('--a', required=True, help='hikari checkpoint, mortal:/path, or ensemble:/a.pth,/b.pth')
+    cp.add_argument('--b', required=True, help='hikari checkpoint, mortal:/path, or ensemble:/a.pth,/b.pth')
     cp.add_argument('--opponent', required=True, help='mortal:/path or hikari:/path, plays the other 3 seats')
     cp.add_argument('--seeds', type=int, default=1000, help='walls (x4 hanchan) at most per model')
     cp.add_argument('--chunk', type=int, default=250, help='walls per step of the sequential test')
@@ -1172,7 +1172,7 @@ def main(argv=None):
         compare(cfg, args.a, args.b, args.opponent, args.seeds, args.chunk, args.log_dir)
     else:
         device = torch.device(cfg['device'])
-        net = args.ckpt if args.ckpt.startswith('mortal:') else load_net(args.ckpt, device)[0]
+        net = args.ckpt if args.ckpt.startswith(('mortal:', 'ensemble:')) else load_net(args.ckpt, device)[0]
         kind, p = args.opponent.split(':', 1)
         s = evaluate(net, kind, p, args.seeds, device, args.log_dir,
                      seed_key=PANEL_KEY if args.panel else HELDOUT_KEY)
