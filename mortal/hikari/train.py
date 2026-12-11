@@ -28,7 +28,7 @@ from .data import LogDataset, RewardFn, to_device
 from .engine import HikariEngine
 from .league import League
 from .losses import POLICY_LOSSES, belief_loss, entropy, kl_to_anchor
-from .model import (HikariNet, OracleCritic, MortalEnsemble, belief_targets, init_from_mortal,
+from .model import (HikariNet, OracleCritic, MortalEnsemble, parse_ensemble_spec, belief_targets, init_from_mortal,
                     mortal_net_config, parameter_count)
 from .stats import format_summary, summarize
 from .duplicate import (TENHOU_PTS, format_pts_report, pts_report, EvalLogs, Gate, diag_rates, format_eval, group_summary, read_eval_logs,
@@ -57,8 +57,8 @@ def build_teacher(cfg, device):
     t = cfg.get('teachers', {})
     if not t.get('files'):
         return None
-    ens = MortalEnsemble(t['files'], t.get('q_temperature', 0.1), device)
-    log.info(f'teacher ensemble of {len(t["files"])} Mortal checkpoints')
+    ens = MortalEnsemble(t['files'], t.get('q_temperature', 0.1), device, weights=t.get('weights'))
+    log.info(f'teacher ensemble of {len(t["files"])} Mortal checkpoints, weights {ens.weights}')
     return ens.to(device)
 
 
@@ -186,7 +186,8 @@ def opponent_engine(spec_kind, spec_path, device, name, temperature=1.0, greedy=
     if spec_kind == 'mortal':
         return load_mortal_engine(spec_path, device, name)
     if spec_kind == 'ensemble':  # comma separated Mortal checkpoints
-        net = MortalEnsemble(spec_path.split(','), device=device)
+        files, weights = parse_ensemble_spec(spec_path)
+        net = MortalEnsemble(files, device=device, weights=weights)
         return HikariEngine(net, name=name, device=device, temperature=temperature, greedy=greedy,
                             enable_amp=device.type == 'cuda')
     net, _ = load_net(spec_path, device)
@@ -748,6 +749,12 @@ def run_selfplay(cfg, iterations=None):
         anchor, _ = load_net(bc_file, device)
         anchor.eval().requires_grad_(False)
 
+    # style reference (e.g. zeus): only measured, never trained towards
+    style_ref = None
+    if lw.get('style_ref'):
+        style_ref = MortalEnsemble([lw['style_ref']], device=device).to(device)
+        log.info(f'style reference {lw["style_ref"]}: logging top-1 agreement as style_top1')
+
     league = League(
         path.join(run_dir, 'league.json'),
         self_play_prob=c.get('self_play_prob', 0.6),
@@ -866,6 +873,7 @@ def run_selfplay(cfg, iterations=None):
                 ref_logits = learner_old(obs, masks, with_aux=False)['logits'].float() if learner_old is not None else old_logits
                 baseline = critic(obs, inv).float()
                 anchor_logits = anchor(obs, masks, with_aux=False)['logits'].float() if anchor is not None and anchor_w > 0 else None
+                style_logits = style_ref(obs, masks)['logits'] if style_ref is not None else None
             adv = rewards - baseline
             if lw.get('adv_norm', True):
                 adv = adv / adv.std().clamp_min(1e-6)
@@ -938,6 +946,10 @@ def run_selfplay(cfg, iterations=None):
                 with torch.no_grad():
                     extra['actor_kl'] = a_kl
                     extra['actor_agree'] = (a_logits.argmax(-1) == logits.argmax(-1)).float().mean()
+            if style_logits is not None:
+                extra['style_top1'] = (style_logits.argmax(-1) == logits.detach().argmax(-1)).float().mean()
+            if anchor_logits is not None:
+                extra['anchor_top1'] = (anchor_logits.argmax(-1) == logits.detach().argmax(-1)).float().mean()
             meter.add({'policy_loss': pl, 'entropy': ent, 'grad_norm': gn, 'adv_abs': adv.abs().mean(), **pstats, **stats, **extra})
         it += 1
         if not pipeline and it < end_it:

@@ -34,6 +34,7 @@ files = [
     'D:/majhongai/models/Throne_v2.pth',
     'D:/majhongai/models/Lance_v3.pth',
 ]
+weights = [0.5, 0.25, 0.25]      # zeus first: the user wants zeus's style kept
 q_temperature = 0.25             # softmax(Q/T): argmax (= greedy eval play) unchanged; T=0.1 gave self-play entropy 0.06 from zeus (nearly deterministic)
 
 [model]
@@ -93,6 +94,7 @@ entropy_weight_max = 0.02
 # entropy_anneal_iters = 50
 # entropy_target_final = 0.08
 anchor_kl_weight = 0.1         # stay near the teacher ensemble at first
+style_ref = 'D:/majhongai/models/zeus.pth'   # logged only: style_top1 = greedy-action agreement with zeus
 anchor_kl_decay = 0.99         # ~0.37x after 100 iterations
 value_weight = 0.5
 rank_weight = 0.1

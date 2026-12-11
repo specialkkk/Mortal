@@ -366,12 +366,19 @@ def init_from_mortal(net: 'HikariNet', state_file, q_temperature=0.1):
 
 
 class MortalEnsemble(nn.Module):
-    """Policy = mean_i softmax(Q_i / T) over several Mortal checkpoints. Used
+    """Policy = sum_i w_i softmax(Q_i / T) over several Mortal checkpoints
+    (equal weights unless ``weights`` is given; they are normalised). Used
     as the distillation teacher, as the KL anchor and as a table opponent.
     Exposes the same ``forward(obs, masks, with_aux)`` as HikariNet."""
 
-    def __init__(self, state_files, q_temperature=0.1, device='cpu'):
+    def __init__(self, state_files, q_temperature=0.1, device='cpu', weights=None):
         super().__init__()
+        if weights is None:
+            weights = [1.0] * len(state_files)
+        if len(weights) != len(state_files) or min(weights) < 0 or sum(weights) <= 0:
+            raise ValueError(f'ensemble weights {weights} do not match {len(state_files)} checkpoints')
+        total = float(sum(weights))
+        self.weights = [w / total for w in weights]
         brains, dqns = [], []
         for f in state_files:
             brain, dqn, version, _ = load_mortal(f, device)
@@ -389,10 +396,12 @@ class MortalEnsemble(nn.Module):
     def forward(self, obs, masks=None, *, with_aux=False):
         assert masks is not None
         probs = 0
-        for brain, dqn in zip(self.brains, self.dqns):
+        for w, brain, dqn in zip(self.weights, self.brains, self.dqns):
+            if w == 0:
+                continue
             q = dqn(brain(obs), masks).float()
-            probs = probs + (q / self.q_temperature).softmax(-1)
-        logits = (probs / len(self.brains)).log()
+            probs = probs + w * (q / self.q_temperature).softmax(-1)
+        logits = probs.log()
         return {'logits': logits.masked_fill(~masks, -torch.inf)}
 
 
@@ -445,3 +454,27 @@ def belief_targets(invisible_obs: Tensor, version=4):
 
 def parameter_count(module):
     return sum(p.numel() for p in module.parameters() if p.requires_grad)
+
+
+def parse_ensemble_spec(spec):
+    """'a.pth@0.5,b.pth@0.25,c.pth@0.25' -> (files, weights); weights are
+    None when no file carries an @weight suffix."""
+    files, weights = [], []
+    for part in spec.split(','):
+        part = part.strip()
+        head, sep, tail = part.rpartition('@')
+        w = None
+        if sep:
+            try:
+                w = float(tail)
+            except ValueError:
+                w = None
+        if w is None:
+            files.append(part); weights.append(None)
+        else:
+            files.append(head); weights.append(w)
+    if all(w is None for w in weights):
+        return files, None
+    if any(w is None for w in weights):
+        raise ValueError(f'ensemble spec {spec!r}: give a weight for every file or for none')
+    return files, weights

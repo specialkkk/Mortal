@@ -463,3 +463,8 @@ python -m hikari.supervise -c cfg.toml --expect "runs/teacher/**/*.json.gz" -- g
 | 用完即释放 | 每轮结束释放本轮的对局、数据加载器、策略快照和最后一个 batch，然后 `gc.collect()` 加 `torch.cuda.empty_cache()` |
 
 日志：`supervise.log`（守护程序）、`train.log`（训练输出）、`memory.csv`、`effective_config.toml`（实际使用的配置）。停止：Linux 用 `kill $(cat supervisor.pid)`，守护程序会先停掉训练进程再退出；Windows 用 `taskkill /T /F /PID <supervisor.pid 里的进程号>`，`/T` 会连同训练进程一起结束。
+
+## 15. 以 zeus 为主：加权老师和风格监测
+
+- `[teachers] weights = [0.5, 0.25, 0.25]`：集成老师按权重混合 softmax(Q/T)，自动归一化；不写则等权。命令行里的 `ensemble:` 规格也支持权重：`ensemble:D:/m/zeus.pth@0.5,D:/m/Throne_v2.pth@0.25,D:/m/Lance_v3.pth@0.25`（要么都写权重，要么都不写）。
+- `[loss] style_ref = 'zeus.pth'`：只做监测，不参与训练。每轮 metrics 里记录 `style_top1`（和 zeus 贪心动作相同的比例），有 KL 锚点时还记录 `anchor_top1`。风格跑偏会先在这里看到。

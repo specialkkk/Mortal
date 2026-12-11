@@ -148,6 +148,26 @@ def test_init_from_mortal_matches_q(tmp_path):
     assert out['hand_logits'].shape == (8, 3, 34, 5)
 
 
+def test_weighted_ensemble(tmp_path):
+    from hikari.model import MortalEnsemble, parse_ensemble_spec
+    f1, f2 = str(tmp_path / 'a.pth'), str(tmp_path / 'b.pth')
+    _fake_mortal_ckpt(f1); _fake_mortal_ckpt(f2)
+    obs, masks = random_batch()
+    with torch.no_grad():
+        p1 = MortalEnsemble([f1])(obs, masks)['logits'].exp()
+        p2 = MortalEnsemble([f2])(obs, masks)['logits'].exp()
+        pw = MortalEnsemble([f1, f2], weights=[3, 1])(obs, masks)['logits'].exp()
+        p0 = MortalEnsemble([f1, f2], weights=[1, 0])(obs, masks)['logits'].exp()
+    assert torch.allclose(pw[masks], (0.75 * p1 + 0.25 * p2)[masks], atol=1e-5)
+    assert torch.allclose(p0[masks], p1[masks], atol=1e-6)
+    assert parse_ensemble_spec('a.pth,b.pth') == (['a.pth', 'b.pth'], None)
+    assert parse_ensemble_spec('D:/m/z.pth@0.5,/x@y.pth@0.25') == (['D:/m/z.pth', '/x@y.pth'], [0.5, 0.25])
+    with pytest.raises(ValueError):
+        parse_ensemble_spec('a.pth@0.5,b.pth')
+    with pytest.raises(ValueError):
+        MortalEnsemble([f1, f2], weights=[1])
+
+
 def test_attention_insert_keeps_warm_start(tmp_path):
     """Zero-initialised attention blocks inside the Mortal ResNet do not change
     the warm-started policy, and they receive gradient through their gates."""
@@ -281,7 +301,7 @@ def test_end_to_end(tmp_path):
     cfg2['model'].update(attn_after_blocks=[1], attn_heads=2)
     cfg2['ema_decay'] = 0.9
     cfg2['optim']['new_param_lr_mult'] = 10
-    cfg2['teachers'] = {'files': [mortal_ckpt, mortal2], 'q_temperature': 0.1}
+    cfg2['teachers'] = {'files': [mortal_ckpt, mortal2], 'q_temperature': 0.1, 'weights': [0.7, 0.3]}
     cfg2['selfplay'].update(external_opponents={'m1': mortal_ckpt, 'm2': mortal2}, self_play_prob=0.5, kl_target=0.01)
     cfg2['eval'] = {'every': 1, 'opponent': f'mortal:{mortal_ckpt}', 'seeds': 1,
                     'extra_seeds': 1, 'extra_opponents': {'m2': f'mortal:{mortal2}'}}
@@ -292,7 +312,7 @@ def test_end_to_end(tmp_path):
     from hikari.grp import train_grp
     train_grp([str(run2 / 'teacher' / '*.json.gz')], str(run2 / 'grp.pth'), steps=3, batch_size=16, hidden_size=8, num_layers=1)
     cfg2['reward'] = {'grp_state_file': str(run2 / 'grp.pth'), 'pts': [6.0, 3.0, 0.0, -9.0]}
-    cfg2['loss'].update(entropy_target=1.0, entropy_beta=1e-3)
+    cfg2['loss'].update(entropy_target=1.0, entropy_beta=1e-3, style_ref=mortal_ckpt)
     assert run_bc(cfg2) == 3
     assert os.path.exists(run2 / 'bc_ema.pth')
     assert run_selfplay(cfg2, iterations=1) == 1
@@ -305,6 +325,8 @@ def test_end_to_end(tmp_path):
     assert len(res) == 2 and all('verdict' in r for r in res.values())
     rec = [json.loads(l) for l in open(run2 / 'metrics.jsonl')][-1]
     assert 'm2' in rec['eval_extra']
+    sp = [r for r in map(json.loads, open(run2 / 'metrics.jsonl')) if r.get('stage') == 'selfplay'][-1]
+    assert 0 <= sp['style_top1'] <= 1 and 0 <= sp['anchor_top1'] <= 1
     assert len(table) == 2
     net, _ = load_net(str(tmp_path / 'latest.pth'))
     s = evaluate(net, 'mortal', mortal_ckpt, 1, torch.device('cpu'), str(tmp_path / 'eval'))
