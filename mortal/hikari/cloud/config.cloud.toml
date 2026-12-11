@@ -158,6 +158,7 @@ pts = [90, 45, 0, -135]        # Tenhou Houou placement points: what stable dan 
 extra_seeds = 250              # 1,000 hanchans per extra opponent
 target = 2.48                  # goal: avg rank <= 2.48 vs 3x zeus (equal = 2.50); TARGET MET only on fresh walls
 confirm_seeds = 5000           # full screening eval <= target -> confirm on 20,000 fresh duplicate hanchans (-> target_met_<iter>.pth)
+monitor_seeds = 500            # 2,000 duplicate hanchans vs each monitor opponent
 [eval.extra_opponents]
 Throne_v2 = 'mortal:/root/data/hikari/models/Throne_v2.pth'
 Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out
@@ -165,6 +166,12 @@ Aegis_v2 = 'mortal:/root/data/hikari/models/Aegis_v2.pth'   # held out
 # Read by `python -m hikari -c <this file> prism ...` (any flag of hikari.prism;
 # top_k = 3 is --top-k 3). --ckpt defaults to <run_dir>/best.pth, --grp to
 # [reward].grp_state_file, and `prism loop` promotes with the [eval] rule above.
+
+# played at every eval (promoted or not), tracking only. Lance_v3 tied zeus in
+# the round robin (2.453 vs 2.464). It is also a training opponent and a
+# teacher, so it is not held out: read it next to the zeus / Aegis_v2 numbers.
+[eval.monitor_opponents]
+Lance_v3 = 'mortal:/root/data/hikari/models/Lance_v3.pth'
 [prism]
 rollouts = 8
 top_k = 3

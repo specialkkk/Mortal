@@ -473,6 +473,8 @@ def promotion_eval(net, ev, device, log_dir, best_groups):
     2. Anti-overfitting veto (PR #1): only if step 1 says promote, play every
        ``ev['extra_opponents']`` model; a candidate that is significantly
        weaker than any of them is not promoted, however good it is vs zeus.
+    3. ``ev['monitor_opponents']`` (``monitor_seeds`` each) are played at every
+       eval, promoted or not, for tracking only.
 
     Returns (summary, promote, extras)."""
     s = gated_eval(net, ev['opponent'], ev, device, path.join(log_dir, 'eval_games'), reference_groups=best_groups)
@@ -490,6 +492,14 @@ def promotion_eval(net, ev, device, log_dir, best_groups):
             if s2['verdict'] == 'WEAKER (significant)':
                 promote = False
                 s['decision'] = f'vetoed ({name})'
+    # 3. monitor opponents: always played and logged, never block promotion
+    for name, spec in (ev.get('monitor_opponents') or {}).items():
+        k2, p2 = spec.split(':', 1)
+        s2 = evaluate(net, k2, p2, ev.get('monitor_seeds', ev.get('extra_seeds', 250)), device,
+                      path.join(log_dir, f'eval_games_{name}'), pts=ev.get('pts'))
+        s2['verdict'] = verdict(s2, ev.get('target'))
+        extras[name] = public(s2)
+        log.info(f'monitor vs {name}: {format_summary(s2)} -> {s2["verdict"]}')
     return s, promote, extras
 
 
