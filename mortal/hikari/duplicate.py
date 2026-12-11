@@ -30,6 +30,8 @@ from os import path
 import numpy as np
 
 TENHOU_PTS = (90.0, 45.0, 0.0, -135.0)
+THRONE_PTS = (90.0, 45.0, -45.0, -90.0)   # Mahjong Soul Throne room uma-style placement points
+PTS_SCHEMES = {'tenhou': TENHOU_PTS, 'throne': THRONE_PTS}
 _NAME_RE = re.compile(r'^(\d+)_(\d+)_([abcd])\.json\.gz$')
 
 DIAG_KEYS = ('kyoku', 'win', 'deal_in', 'riichi', 'call_kyoku', 'tsumo', 'ryukyoku_tenpai')
@@ -123,6 +125,23 @@ def group_summary(groups):
     mean = float(m.mean())
     se = float(m.std(ddof=1) / math.sqrt(n)) if n > 1 else math.inf
     return {'walls': n, 'avg_pt': mean, 'avg_pt_se': se, 'avg_pt_ci95': (mean - 1.96 * se, mean + 1.96 * se)}
+
+
+def pts_report(files, name='hikari'):
+    """avg pt per hanchan (with a CI over walls) under every scoring scheme
+    in ``PTS_SCHEMES``, read back from the same logs."""
+    files = list(files)
+    out = {}
+    for scheme, pts in PTS_SCHEMES.items():
+        g = group_summary(read_eval_logs(files, name, pts).groups)
+        if g.get('walls'):
+            out[scheme] = {'avg_pt': g['avg_pt'], 'avg_pt_ci95': g['avg_pt_ci95']}
+    return out
+
+
+def format_pts_report(rep):
+    return ', '.join(f"{k} {v['avg_pt']:+.2f} pt [{v['avg_pt_ci95'][0]:+.2f}, {v['avg_pt_ci95'][1]:+.2f}]"
+                     for k, v in rep.items())
 
 
 def diag_rates(diag):

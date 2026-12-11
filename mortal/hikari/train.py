@@ -31,7 +31,7 @@ from .losses import POLICY_LOSSES, belief_loss, entropy, kl_to_anchor
 from .model import (HikariNet, OracleCritic, MortalEnsemble, belief_targets, init_from_mortal,
                     mortal_net_config, parameter_count)
 from .stats import format_summary, summarize
-from .duplicate import (TENHOU_PTS, EvalLogs, Gate, diag_rates, format_eval, group_summary, read_eval_logs,
+from .duplicate import (TENHOU_PTS, format_pts_report, pts_report, EvalLogs, Gate, diag_rates, format_eval, group_summary, read_eval_logs,
                         sequential_eval)
 
 log = logging.getLogger('hikari')
@@ -1177,8 +1177,10 @@ def main(argv=None):
         s = evaluate(net, kind, p, args.seeds, device, args.log_dir,
                      seed_key=PANEL_KEY if args.panel else HELDOUT_KEY)
         s['verdict'] = verdict(s, args.target if args.target is not None else cfg.get('eval', {}).get('target'))
+        s['pts'] = pts_report(glob.glob(path.join(args.log_dir, '*.json.gz')))
         print(format_summary(s), '->', s['verdict'])
         print(format_eval(s))
+        print(format_pts_report(s['pts']))
         print(json.dumps(public(s)))
 
 
